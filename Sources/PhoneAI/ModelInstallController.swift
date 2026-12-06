@@ -296,6 +296,7 @@ public actor ModelInstallController {
             break
         }
 
+        try descriptor.validate()
         try ensureFreeSpace()
         guard
             let downloader = downloaderOverride ?? ModelDownloaderResolver.downloader(for: descriptor.installMethod)

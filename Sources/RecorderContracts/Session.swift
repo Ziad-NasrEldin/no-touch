@@ -8,6 +8,22 @@ public enum SessionState: String, Codable, Sendable, CaseIterable {
     case paused
     case interrupted
     case stopped
+
+    /// Allowed lifecycle transitions for one session ID. `.stopped` is
+    /// terminal — starting again creates a fresh session ID.
+    public var allowedNextStates: Set<SessionState> {
+        switch self {
+        case .idle: return [.recording]
+        case .recording: return [.paused, .interrupted, .stopped]
+        case .paused: return [.recording, .stopped]
+        case .interrupted: return [.recording, .stopped]
+        case .stopped: return []
+        }
+    }
+
+    public func canTransition(to next: SessionState) -> Bool {
+        allowedNextStates.contains(next)
+    }
 }
 
 public enum FailureReason: String, Codable, Sendable {

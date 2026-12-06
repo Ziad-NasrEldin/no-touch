@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MSG_FILE="${1:-}"
+if [[ -z "$MSG_FILE" || ! -f "$MSG_FILE" ]]; then
+  echo "ERROR: commit-msg hook requires a commit message file path" >&2
+  exit 1
+fi
+
+SUBJECT="$(grep -v '^#' "$MSG_FILE" | head -n 1 | tr -d '\r')"
+BODY="$(grep -v '^#' "$MSG_FILE" || true)"
+
+if [[ -z "$SUBJECT" ]]; then
+  echo "ERROR: Commit message subject cannot be empty." >&2
+  exit 1
+fi
+
+# Allow git-generated merge/revert/fixup/squash subjects
+if [[ "$SUBJECT" =~ ^(Merge\ |Revert\ |fixup!\ |squash!\ ) ]]; then
+  exit 0
+fi
+
+# Enforce Conventional Commits subject format matching repo history
+if ! [[ "$SUBJECT" =~ ^(feat|fix|perf|chore|docs|refactor|test|ci|build|revert)(\([a-zA-Z0-9._/-]+\))?!?:[[:space:]].+ ]]; then
+  echo "ERROR: Commit subject must follow Conventional Commits (e.g. 'fix: ...', 'chore(scope): ...')." >&2
+  echo "  Got: $SUBJECT" >&2
+  exit 1
+fi
+
+# Reject merge conflict markers or accidental WIP commits
+if echo "$BODY" | grep -qE '^(<<<<<<<|=======|>>>>>>>)'; then
+  echo "ERROR: Commit message contains merge conflict markers." >&2
+  exit 1
+fi

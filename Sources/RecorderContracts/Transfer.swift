@@ -33,4 +33,15 @@ public struct TransferAcknowledgment: Codable, Sendable, Equatable, Hashable {
         self.verifiedSHA256Hex = verifiedSHA256Hex
         self.storedByteCount = storedByteCount
     }
+
+    /// Verifies that this acknowledgment authorizes retiring `chunk`'s local
+    /// watch copy: status must be `.acknowledged`, identity must match, and
+    /// both digest (case-insensitive hex) and byte count must agree.
+    public func matches(chunk: AudioChunkMetadata) -> Bool {
+        status == .acknowledged
+            && chunkID == chunk.id
+            && sessionID == chunk.sessionID
+            && verifiedSHA256Hex.lowercased() == chunk.integrity.sha256Hex.lowercased()
+            && storedByteCount == chunk.integrity.byteCount
+    }
 }

@@ -243,10 +243,7 @@ public actor WatchTransferService: WatchTransferServiceProtocol {
             return
         }
         let chunk = entries[index].chunk
-        let digestMatches = acknowledgment.verifiedSHA256Hex == chunk.integrity.sha256Hex
-        let sizeMatches = acknowledgment.storedByteCount == chunk.integrity.byteCount
-        let sessionMatches = acknowledgment.sessionID == chunk.sessionID
-        guard digestMatches && sizeMatches && sessionMatches else {
+        guard acknowledgment.matches(chunk: chunk) else {
             entries[index].status = .failed
             entries[index].lastError = "ack-mismatch"
             persist()

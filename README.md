@@ -9,7 +9,7 @@
 [![iOS](https://img.shields.io/badge/iOS-17%2B-000000?logo=apple&logoColor=white)](https://developer.apple.com/ios/)
 [![watchOS](https://img.shields.io/badge/watchOS-10%2B-000000?logo=apple&logoColor=white)](https://developer.apple.com/watchos/)
 [![Swift](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)](https://swift.org)
-[![On-device AI](https://img.shields.io/badge/AI-100%25%20on--device-DA291C)](docs/spec.md)
+[![On-device AI](https://img.shields.io/badge/AI-100%25%20on--device-DA291C)](#privacy-by-design)
 [![License](https://img.shields.io/badge/License-MIT-F2F0EB)](LICENSE)
 
 </div>
@@ -88,14 +88,24 @@ No Touch/
 │   ├── RecorderWidgets/     # Live Activity + Dynamic Island
 │   └── Shared/              # Shared ActivityKit attributes
 ├── Sources/
-│   ├── WatchCapture/        # Chunked recording, buffering, transfer queue
-│   ├── RecorderContracts/   # Shared models, protocols, policies
-│   ├── PhoneAI/             # WhisperKit + MLX adapters, model catalog
-│   ├── PhoneStorage/        # SQLite archive, FTS, WatchConnectivity
-│   └── PhoneIntegration/    # Session coordinator, background analysis
-├── WatchRecorder.xcodeproj  # App targets (watchOS + iOS)
-├── Package.swift            # SwiftPM libraries
-└── docs/                    # Product spec, assets, reference material
+│   ├── RecorderContracts/   # Shared models, protocols, lifecycle & policy types
+│   ├── AudioCapture/        # Shared chunked AVFoundation capture core
+│   ├── WatchCapture/        # watchOS capture wrapper + durable transfer queue
+│   ├── PhoneAI/             # WhisperKit + MLX adapters, model catalog, grounding
+│   ├── PhoneStorage/        # SQLite archive, Arabic/English search, WatchConnectivity
+│   └── PhoneIntegration/    # Session coordinator, background analysis scheduler
+├── Tests/
+│   ├── SessionLifetimeTests/ # Session liveness, snapshot ordering, relaunch recovery
+│   └── InvariantTests/       # Architecture, transfer, archive, and AI invariant suites
+├── Scripts/
+│   ├── verify.sh                 # One-command invariants + SwiftLint + Swift test gate
+│   ├── check-agent-invariants.sh # Fast retirement, doc-drift, entitlement & Xcode-sync checks
+│   └── install-hooks.sh          # Installs tracked Git hooks (.githooks/)
+├── .githooks/                    # Tracked pre-commit & commit-msg safety hooks
+├── .swiftlint.yml                # Architectural & safety lint rules
+├── WatchRecorder.xcodeproj   # App targets (watchOS + iOS + Widgets)
+├── Package.swift             # SwiftPM libraries & tests
+└── docs/assets/              # App icon & screenshots
 ```
 
 ## Getting started
@@ -120,7 +130,7 @@ The iPhone app will prompt you to install a speech model (WhisperKit variant) an
 
 ## Status
 
-No Touch is in active development. The full capture → transfer → archive → analysis pipeline is implemented end to end; real-device endurance trials and Arabic accuracy evaluation on target hardware are in progress before any "all-day" claim is made. See [docs/spec.md](docs/spec.md) for the complete product specification, verification plan, and explicit non-goals.
+No Touch is in active development. The full capture → transfer → archive → analysis pipeline is implemented end to end and verified by `./Scripts/verify.sh` (`swiftlint` + `swift test`); real-device endurance trials and Saudi/Gulf Arabic accuracy evaluation on target hardware are in progress before any "all-day" claim is made.
 
 ## License
 

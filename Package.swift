@@ -44,6 +44,17 @@ let package = Package(
         .testTarget(
             name: "SessionLifetimeTests",
             dependencies: ["RecorderContracts", "AudioCapture", "WatchCapture", "PhoneStorage"]
+        ),
+        .testTarget(
+            name: "InvariantTests",
+            dependencies: [
+                "RecorderContracts",
+                "AudioCapture",
+                "WatchCapture",
+                "PhoneStorage",
+                "PhoneAI",
+                "PhoneIntegration"
+            ]
         )
     ]
 )

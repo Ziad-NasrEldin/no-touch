@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+cd "$ROOT_DIR"
+
+# 1. Block staging private audio recordings, local databases, signing keys, or secrets
+STAGED_FILES="$(git diff --cached --name-only --diff-filter=ACM)"
+if [[ -n "$STAGED_FILES" ]]; then
+  while IFS= read -r file; do
+    case "$file" in
+      .env|.env.*)
+        if [[ "$file" != ".env.example" ]]; then
+          echo "ERROR: Refusing to commit secret env file: $file" >&2
+          exit 1
+        fi
+        ;;
+      *.m4a|*.wav|*.caf|*.aac|*.sqlite3|*.sqlite3-wal|*.sqlite3-shm|*.p12|*.mobileprovision|AuthKey_*.p8|*.pem|*.key)
+        echo "ERROR: Refusing to commit private recording, archive database, or credential file: $file" >&2
+        exit 1
+        ;;
+    esac
+  done <<< "$STAGED_FILES"
+fi
+
+# 2. Fast invariant & doc-drift check (<0.1s)
+"$ROOT_DIR/Scripts/check-agent-invariants.sh"
+
+# 3. Architectural & safety SwiftLint check (<1s)
+if command -v swiftlint >/dev/null 2>&1; then
+  swiftlint lint --strict --config "$ROOT_DIR/.swiftlint.yml" --quiet
+else
+  echo "ERROR: swiftlint not found on PATH (install via: brew install swiftlint)" >&2
+  exit 1
+fi

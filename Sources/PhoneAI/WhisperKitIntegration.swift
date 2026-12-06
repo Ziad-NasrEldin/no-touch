@@ -37,6 +37,10 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
         guard case .whisperKitRepository(let variant, _) = descriptor.installMethod else {
             preconditionFailure("WhisperKitSpeechEngine requires a whisperKitRepository descriptor")
         }
+        precondition(
+            descriptor.isMultilingualArabicCapable,
+            "WhisperKitSpeechEngine requires an Arabic-capable multilingual descriptor (English-only variants are forbidden)"
+        )
         self.variant = variant
         self.descriptorID = descriptor.id
         self.modelVersion = descriptor.modelVersion

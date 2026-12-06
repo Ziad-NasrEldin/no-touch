@@ -70,6 +70,40 @@ public struct ModelDescriptor: Codable, Sendable, Equatable, Identifiable {
         self.minimumFreeBytes = minimumFreeBytes
         self.languages = languages
     }
+
+    /// True when the descriptor covers Arabic and does not select an
+    /// English-only Whisper variant (`.en`, `-en`, `_en`).
+    public var isMultilingualArabicCapable: Bool {
+        let normalizedLanguages = Set(languages.map { $0.lowercased() })
+        guard normalizedLanguages.contains(where: { $0 == "ar" || $0.hasPrefix("ar-") }) else {
+            return false
+        }
+        if case .whisperKitRepository(let variant, _) = installMethod {
+            let lowered = variant.lowercased()
+            if lowered.hasSuffix(".en") || lowered.hasSuffix("-en") || lowered.hasSuffix("_en") {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Validates domain invariants required for on-device Arabic/English models.
+    public func validate() throws {
+        guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !modelVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PhoneAIError.invalidModelDescriptor("model id and modelVersion must be non-empty")
+        }
+        guard isMultilingualArabicCapable else {
+            throw PhoneAIError.invalidModelDescriptor(
+                "model \(id) must support Arabic (multilingual); English-only variants are forbidden"
+            )
+        }
+        if let expectedBytes, expectedBytes > 0, minimumFreeBytes < expectedBytes {
+            throw PhoneAIError.invalidModelDescriptor(
+                "model \(id) minimumFreeBytes (\(minimumFreeBytes)) must be >= expectedBytes (\(expectedBytes))"
+            )
+        }
+    }
 }
 
 /// Measured-candidate catalog. Sizes are repo-reported approximations used

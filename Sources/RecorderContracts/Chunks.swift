@@ -14,6 +14,16 @@ public struct AudioChunkFormat: Codable, Sendable, Equatable, Hashable {
         self.sampleRate = sampleRate
         self.channelCount = channelCount
     }
+
+    /// Captures must be mono with a finite positive sample rate and explicit
+    /// container/codec metadata.
+    public var isValidMonoCaptureFormat: Bool {
+        channelCount == 1
+            && sampleRate.isFinite
+            && sampleRate > 0
+            && !container.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !codec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 }
 
 /// Optional VAD bookkeeping. Discarding silence reduces transfer/analysis work

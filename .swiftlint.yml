@@ -1,0 +1,88 @@
+# Architectural and safety lint rules replacing unstructured prose invariants
+# from docs/spec.md, docs/crash-audit.html, and historical agent briefings.
+# Run: swiftlint lint --strict
+
+included:
+  - Sources
+  - Apps
+
+excluded:
+  - .build
+  - DerivedData
+  - Tests
+
+# Keep style noise off so every violation is a real architectural or crash hazard.
+only_rules:
+  - custom_rules
+
+custom_rules:
+  no_foundation_models:
+    name: "No Apple Intelligence (FoundationModels)"
+    included: "(Sources|Apps)/.*\\.swift$"
+    regex: "^\\s*import\\s+FoundationModels\\b"
+    message: "iPhone 14 Pro Max is ineligible for Apple Intelligence; never import FoundationModels."
+    severity: error
+
+  no_cloud_ai_endpoints:
+    name: "No Cloud AI APIs"
+    included: "(Sources|Apps)/.*\\.swift$"
+    regex: "(api\\.openai\\.com|api\\.anthropic\\.com|generativelanguage\\.googleapis\\.com|api\\.groq\\.com|api\\.deepgram\\.com|api\\.assemblyai\\.com|api\\.mistral\\.ai|api\\.cohere\\.ai)"
+    message: "Transcription and intelligence must remain 100% on-device; cloud AI endpoints are forbidden."
+    severity: error
+
+  no_workout_keepalive:
+    name: "No Workout Keep-Alive Hack"
+    included: "(Sources|Apps)/.*\\.swift$"
+    regex: "\\b(HKWorkoutSession|import\\s+HealthKit)\\b"
+    message: "Background capture must use supported audio recording sessions only — never HKWorkoutSession."
+    severity: error
+
+  no_watch_ai_or_storage_imports:
+    name: "Watch & Shared Targets Must Not Import Phone AI or Storage"
+    included: "(Sources/(WatchCapture|AudioCapture|RecorderContracts)|Apps/WatchRecorderApp)/.*\\.swift$"
+    regex: "^\\s*import\\s+(WhisperKit|SpeakerKit|MLX|MLXLLM|MLXLMCommon|PhoneAI|PhoneStorage|PhoneIntegration)\\b"
+    message: "Watch and shared capture targets must never depend on PhoneAI, PhoneStorage, WhisperKit, or MLX."
+    severity: error
+
+  no_whisper_translate_task:
+    name: "Transcribe Only (Never Translate)"
+    included: "(Sources|Apps)/.*\\.swift$"
+    regex: "\\btask\\s*:\\s*\\.translate\\b"
+    message: "Preserve original Saudi/Gulf Arabic and English speech — always use task: .transcribe, never .translate."
+    severity: error
+
+  no_english_only_whisper_variant:
+    name: "No English-Only Whisper Variants"
+    included: "(Sources|Apps)/.*\\.swift$"
+    regex: "\"[^\"]*(tiny|base|small|medium|large)[^\"\\n]*\\.en\""
+    message: "Use multilingual Whisper variants that support Arabic; English-only (.en) variants are forbidden."
+    severity: error
+
+  no_unsafe_unique_keys_dictionary:
+    name: "No Fatal Dictionary(uniqueKeysWithValues:)"
+    included: "(Sources|Apps)/.*\\.swift$"
+    regex: "Dictionary\\s*\\(\\s*uniqueKeysWithValues:"
+    message: "Dictionary(uniqueKeysWithValues:) traps fatally on duplicate keys; use Dictionary(_:uniquingKeysWith:) instead."
+    severity: error
+
+  no_signed_speaker_modulo:
+    name: "No Unchecked Negative Speaker Modulo"
+    included: "(Sources|Apps)/.*\\.swift$"
+    regex: "\\b(speakerID|id)\\s*%\\s*(Self\\.)?palette\\.count\\b"
+    message: "Swift % preserves negative signs and traps on array indexing; use abs(...) % palette.count."
+    severity: error
+
+  no_implicit_inference_download:
+    name: "No Implicit Model Download During Inference"
+    included: "Sources/PhoneAI/.*Integration\\.swift$"
+    regex: "\\bdownload\\s*:\\s*true\\b"
+    message: "Inference engines must load strictly offline (download: false); downloads only happen via ModelInstallController.install()."
+    severity: error
+
+  no_coreml_gpu_compute:
+    name: "Pin CoreML Speech Compute Off GPU"
+    included: "Sources/PhoneAI/.*\\.swift$"
+    regex: "(melCompute|audioEncoderCompute|textDecoderCompute|prefillCompute)\\s*:\\s*\\.all\\b"
+    message: "iOS aborts background GPU execution; pin WhisperKit compute options to .cpuAndNeuralEngine."
+    severity: error
+
