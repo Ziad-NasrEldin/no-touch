@@ -22,6 +22,7 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
 
     private let variant: String
     private let descriptorID: String
+    private let allowsSpeakerDiarization: @Sendable () async -> Bool
     private var pipe: WhisperKit?
     private var speakerModelsBase: URL?
     #if canImport(SpeakerKit)
@@ -29,13 +30,17 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
     private var speakerModelUnavailable = false
     #endif
 
-    public init(descriptor: ModelDescriptor) {
+    public init(
+        descriptor: ModelDescriptor,
+        allowsSpeakerDiarization: @escaping @Sendable () async -> Bool = { true }
+    ) {
         guard case .whisperKitRepository(let variant, _) = descriptor.installMethod else {
             preconditionFailure("WhisperKitSpeechEngine requires a whisperKitRepository descriptor")
         }
         self.variant = variant
         self.descriptorID = descriptor.id
         self.modelVersion = descriptor.modelVersion
+        self.allowsSpeakerDiarization = allowsSpeakerDiarization
     }
 
     public func load(installedAt directory: URL?) async throws {
@@ -150,6 +155,10 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
     ) async {
         #if canImport(SpeakerKit)
         guard !speakerModelUnavailable else { return }
+        // PyannoteConfig leaves CoreML compute units unrestricted (.all, which
+        // can dispatch GPU work) and adds ~200-400 MB of model residency. Skip
+        // diarization whenever GPU/foreground execution is disallowed.
+        guard await allowsSpeakerDiarization() else { return }
         do {
             if speakerKit == nil {
                 // Inference must stay strictly offline: never download from

@@ -83,6 +83,7 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
         guard !prepared else { return }
         try layout.prepare()
         try database.open()
+        layout.applyDatabaseProtectionAttributes()
         prepared = true
         try repairAfterRestart()
     }
@@ -474,6 +475,16 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
                      payload: ["entity": "session", "id": session.id.uuidString])
             return
         }
+        // Snapshots arrive over several unordered WatchConnectivity channels;
+        // a late "recording" must never revive a stopped session.
+        if let existing = try await self.session(id: session.id),
+           !SessionSnapshotOrdering.shouldReplace(existing: existing, with: session) {
+            emitDiag(name: "storage.upsert_stale_snapshot_ignored",
+                     payload: ["id": session.id.uuidString,
+                               "stored": existing.state.rawValue,
+                               "incoming": session.state.rawValue])
+            return
+        }
         try database.execute(
             """
             INSERT INTO sessions (id, state, failure_reason, started_at, stopped_at,
@@ -781,6 +792,10 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
              .text(event.severity.rawValue), .text(event.name),
              .text((try? encode(event.payload)) ?? "{}")]
         )
+        trimDiagnosticsIfNeeded()
+    }
+
+    private func trimDiagnosticsIfNeeded() {
         diagnosticsSinceTrim += 1
         if diagnosticsSinceTrim >= Self.diagnosticsTrimInterval {
             diagnosticsSinceTrim = 0
@@ -1235,6 +1250,7 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
              .text(severity.rawValue), .text(name),
              .text((try? encode(payload)) ?? "{}")]
         )
+        trimDiagnosticsIfNeeded()
     }
 
     // MARK: - Row mappers & coders

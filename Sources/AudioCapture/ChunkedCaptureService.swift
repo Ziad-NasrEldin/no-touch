@@ -198,6 +198,9 @@ public actor ChunkedCaptureService: WatchCaptureServiceProtocol {
 
     public func startSession() async throws -> RecordingSession {
         guard PlatformCaptureEngine.isSupported else { throw RecorderError.notImplemented }
+        guard !isActivating else {
+            throw RecorderError.invalidState(session?.state ?? .idle)
+        }
         if let session, session.state == .recording { return session }
         if let session, session.state == .paused || session.state == .interrupted {
             return try await resumeOnSameSession(now: Date(), via: "start-resume")
@@ -234,13 +237,21 @@ public actor ChunkedCaptureService: WatchCaptureServiceProtocol {
     }
 
     public func stopSession() async throws -> RecordingSession {
-        guard var current = session, current.state != .idle, current.state != .stopped else {
+        guard let current = session, current.state != .idle, current.state != .stopped else {
             throw RecorderError.invalidState(session?.state ?? .idle)
         }
+        return performStop(current, via: "stop")
+    }
+
+    /// Synchronous stop shared by the user action and the automatic
+    /// lifetime ceiling, so the two can never diverge.
+    @discardableResult
+    private func performStop(_ snapshot: RecordingSession, via: String) -> RecordingSession {
+        var current = snapshot
         activationGeneration &+= 1
         cancelRecovery()
         let now = Date()
-        sealActiveChunk(endedAt: now, via: "stop")
+        sealActiveChunk(endedAt: now, via: via)
         haltLoop()
         PlatformCaptureEngine.deactivateAudioSession()
         current.state = .stopped
@@ -249,13 +260,34 @@ public actor ChunkedCaptureService: WatchCaptureServiceProtocol {
         closeOpenInterval(at: now)
         session = current
         wasRecordingBeforeInterruption = false
-        diagnostics.emit(.capture, name: "capture-stopped", payload: sessionPayload())
+        var payload = sessionPayload()
+        payload["via"] = via
+        diagnostics.emit(.capture, name: "capture-stopped", payload: payload)
         commit()
         return current
     }
 
+    /// Ends a session that has outlived `SessionLifetimePolicy
+    /// .maximumSessionDuration`. Returns true when it stopped one.
+    @discardableResult
+    private func enforceLifetimeCeiling(now: Date = Date()) -> Bool {
+        guard let current = session,
+              SessionLifetimePolicy.exceedsMaximumDuration(current, now: now) else { return false }
+        performStop(current, via: "max-duration")
+        return true
+    }
+
     public func currentSession() -> RecordingSession? {
         session
+    }
+
+    /// True while a session is live OR currently activating its audio session,
+    /// so external audio owners (like debug `BackgroundKeepAlive`) never race
+    /// activation and steal `.record`.
+    public var isSessionActiveOrActivating: Bool {
+        if isActivating { return true }
+        guard let state = session?.state else { return false }
+        return SessionLifetimePolicy.isLiveState(state)
     }
 
     public func finalizedChunks(sessionID: UUID) -> [AudioChunkMetadata] {
@@ -299,6 +331,8 @@ public actor ChunkedCaptureService: WatchCaptureServiceProtocol {
     /// as a gap. If capture actually dies, the relaunch gap covers it.
     public func appDidBecomeActive() {
         diagnostics.emit(.lifecycle, name: "app-active", payload: sessionPayload())
+        // Paused/interrupted sessions have no running tick to enforce this.
+        enforceLifetimeCeiling()
     }
 
     public func appWillResignActive() {
@@ -329,6 +363,7 @@ public actor ChunkedCaptureService: WatchCaptureServiceProtocol {
         cancelRecovery()
         let generation = activationGeneration
 
+        var didActivateAudioSession = false
         do {
             try await ensureMicrophonePermission()
             guard generation == activationGeneration else {
@@ -346,8 +381,12 @@ public actor ChunkedCaptureService: WatchCaptureServiceProtocol {
                 activeChunkURL = nil
             }
             try PlatformCaptureEngine.activateAudioSession()
+            didActivateAudioSession = true
             try beginChunk(at: now)
         } catch {
+            if didActivateAudioSession {
+                PlatformCaptureEngine.deactivateAudioSession()
+            }
             // If a pause/stop superseded this activation while suspended, do
             // not overwrite the newer session state with `.interrupted`.
             guard generation == activationGeneration else { throw error }
@@ -440,6 +479,7 @@ public actor ChunkedCaptureService: WatchCaptureServiceProtocol {
 
     private func tick() {
         guard session?.state == .recording, let engine else { return }
+        if enforceLifetimeCeiling() { return }
         guard engine.isCapturing else {
             handleUnexpectedCaptureLoss()
             return
@@ -452,7 +492,7 @@ public actor ChunkedCaptureService: WatchCaptureServiceProtocol {
             }
         }
         ticksSinceHeartbeat += 1
-        if ticksSinceHeartbeat >= 10 {
+        if ticksSinceHeartbeat >= 30 {
             ticksSinceHeartbeat = 0
             if var s = session {
                 s.lastConfirmedCaptureAt = Date()
@@ -479,6 +519,8 @@ public actor ChunkedCaptureService: WatchCaptureServiceProtocol {
         do {
             try next.prepare()
         } catch {
+            // Clean up any 0-byte file `AVAudioRecorder` created on disk.
+            try? FileManager.default.removeItem(at: nextURL)
             // Keep the running chunk going; retry rotation shortly.
             chunkEndsAt = .now + .seconds(15)
             diagnostics.emit(.capture, name: "rotate-prepare-failed", severity: .error,
@@ -648,8 +690,33 @@ public actor ChunkedCaptureService: WatchCaptureServiceProtocol {
             interruptionBegan()
         case .interruptionEnded(let shouldResume):
             interruptionEnded(shouldResume: shouldResume)
+        case .mediaServicesReset:
+            mediaServicesReset()
+        case .routeChanged:
+            routeChanged()
         case .encodeError(let message):
             encodeError(message)
+        }
+    }
+
+    /// `mediaserverd` restarted: there is no matching `.interruptionEnded`,
+    /// so salvage any captured audio, tear down the dead recorder, and
+    /// schedule bounded automatic recovery.
+    private func mediaServicesReset() {
+        guard session?.state == .recording else { return }
+        wasRecordingBeforeInterruption = true
+        sealActiveChunk(endedAt: Date(), via: "media-reset")
+        beginInterruption(at: Date(), reason: .audioSessionInterrupted, detail: "media-services-reset")
+        scheduleAutoRecovery(via: "media-reset-retry")
+    }
+
+    /// Bluetooth/headphone route changed: if CoreAudio halted the active
+    /// recorder, salvage the partial chunk and recover immediately rather
+    /// than waiting silently.
+    private func routeChanged() {
+        guard session?.state == .recording, let engine else { return }
+        if !engine.isCapturing {
+            handleUnexpectedCaptureLoss()
         }
     }
 
@@ -781,6 +848,32 @@ public actor ChunkedCaptureService: WatchCaptureServiceProtocol {
             s.failureReason = .unrecoverableTermination
             relaunchGap = true
         }
+        // A session that died long ago (or outlived the recording-day
+        // ceiling) is closed out rather than left "interrupted" forever:
+        // the stop time is the last moment audio was actually confirmed.
+        let lastEvidence = persisted.session.lastConfirmedCaptureAt ?? s.startedAt ?? now
+        let abandoned = relaunchGap
+            && now.timeIntervalSince(lastEvidence) >= SessionLifetimePolicy.relaunchAbandonAfter
+        if abandoned || SessionLifetimePolicy.exceedsMaximumDuration(s, now: now) {
+            let stopAt = min(now, max(lastEvidence, s.startedAt ?? lastEvidence))
+            for index in s.interruptionIntervals.indices {
+                let interval = s.interruptionIntervals[index]
+                if interval.endedAt == nil || (interval.endedAt ?? stopAt) > stopAt {
+                    s.interruptionIntervals[index].endedAt = max(interval.beganAt, stopAt)
+                }
+            }
+            // The relaunch gap appended above is now zero-length; drop it.
+            s.interruptionIntervals.removeAll {
+                $0.reason == .unrecoverableTermination && $0.endedAt == $0.beganAt
+            }
+            s.state = .stopped
+            s.stoppedAt = stopAt
+            diagnostics.emit(.lifecycle, name: "relaunch-session-closed", severity: .warning, payload: [
+                "sessionID": s.id.uuidString,
+                "stoppedAt": "\(stopAt.timeIntervalSince1970)",
+                "reason": abandoned ? "abandoned" : "max-duration"
+            ])
+        }
         let finalized = store.loadManifest(sessionID: s.id)
         let nextSequence = persisted.nextSequence
         try? store.save(PersistedCapture(session: s, nextSequence: nextSequence))
@@ -906,7 +999,8 @@ public actor ChunkedCaptureService: WatchCaptureServiceProtocol {
         var hasher = SHA256()
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        while let data = try handle.read(upToCount: 1 << 20), !data.isEmpty {
+        // 64 KB buffer keeps peak transient RAM tiny on watchOS.
+        while let data = try handle.read(upToCount: 64 * 1024), !data.isEmpty {
             hasher.update(data: data)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()

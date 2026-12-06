@@ -58,6 +58,7 @@ public actor TextIntelligenceAdapter: TextIntelligenceAdapterProtocol, EngineBac
     private let installController: ModelInstallController
     private let gate: ModelExecutionGate
     private let configuration: TextIntelligenceConfiguration
+    private let canExecuteModel: @Sendable () async -> Bool
     private let diagnostics: @Sendable (DiagnosticsEvent) -> Void
 
     private struct BoundaryKey: Hashable {
@@ -74,12 +75,14 @@ public actor TextIntelligenceAdapter: TextIntelligenceAdapterProtocol, EngineBac
         installController: ModelInstallController,
         gate: ModelExecutionGate,
         configuration: TextIntelligenceConfiguration = .init(),
+        canExecuteModel: @escaping @Sendable () async -> Bool = { true },
         diagnostics: @escaping @Sendable (DiagnosticsEvent) -> Void = { _ in }
     ) {
         self.engine = engine
         self.installController = installController
         self.gate = gate
         self.configuration = configuration
+        self.canExecuteModel = canExecuteModel
         self.diagnostics = diagnostics
         self.heuristic = ConversationGroupingHeuristic(gapThreshold: configuration.gapThreshold)
     }
@@ -115,6 +118,9 @@ public actor TextIntelligenceAdapter: TextIntelligenceAdapterProtocol, EngineBac
         var groups = heuristic.propose(sessionID: sessionID, segments: segments)
 
         guard allowModelRefinement, configuration.enableModelBoundaryRefinement, groups.count > 1 else {
+            return groups
+        }
+        guard await canExecuteModel() else {
             return groups
         }
         guard let installed = try await readyInstallDirectoryIfAny() else {
@@ -167,8 +173,12 @@ public actor TextIntelligenceAdapter: TextIntelligenceAdapterProtocol, EngineBac
         )
 
         let engine = self.engine
+        let canExecute = self.canExecuteModel
+        guard await canExecute() else { throw CancellationError() }
         var result = try await gate.withExclusiveAccess {
+            guard await canExecute() else { throw CancellationError() }
             try await engine.load(installedAt: installed)
+            guard await canExecute() else { throw CancellationError() }
             return try await engine.complete(request)
         }
 
@@ -191,8 +201,11 @@ public actor TextIntelligenceAdapter: TextIntelligenceAdapterProtocol, EngineBac
                 maxTokens: request.maxTokens,
                 temperature: request.temperature
             )
+            guard await canExecute() else { throw CancellationError() }
             result = try await gate.withExclusiveAccess {
-                try await engine.complete(retry)
+                guard await canExecute() else { throw CancellationError() }
+                try await engine.load(installedAt: installed)
+                return try await engine.complete(retry)
             }
             metadata = try MetadataResponseParser.parse(
                 raw: result.text,
@@ -281,12 +294,13 @@ public actor TextIntelligenceAdapter: TextIntelligenceAdapterProtocol, EngineBac
         installedAt: URL?,
         beforeModelLoad: (@Sendable () async -> Void)?
     ) async -> [Int] {
-        let byID = Dictionary(uniqueKeysWithValues: segments.map { ($0.id, $0) })
+        let byID = Dictionary(segments.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         var mergeIndices: [Int] = []
         var notifiedModelLoad = false
 
         for candidate in candidates {
             if Task.isCancelled { break }
+            guard await canExecuteModel() else { break }
             let earlierGroup = groups[candidate.laterGroupIndex - 1]
             let laterGroup = groups[candidate.laterGroupIndex]
             guard let earlierBoundaryID = earlierGroup.segmentIDs.last,
@@ -341,8 +355,11 @@ public actor TextIntelligenceAdapter: TextIntelligenceAdapterProtocol, EngineBac
 
             do {
                 let engine = self.engine
+                let canExecute = self.canExecuteModel
                 let result = try await gate.withExclusiveAccess {
+                    guard await canExecute() else { throw CancellationError() }
                     try await engine.load(installedAt: installedAt)
+                    guard await canExecute() else { throw CancellationError() }
                     return try await engine.complete(request)
                 }
                 let cleaned = MetadataResponseParser.stripThinkingBlocks(from: result.text)

@@ -17,25 +17,25 @@ struct ContentView: View {
                 Text("No Touch")
                     .font(.headline)
 
-                Text(state.rawValue)
+                Text(state.displayName)
                     .font(.title3)
                     .foregroundStyle(stateColor)
 
                 if let failure = model.session?.failureReason {
-                    Text(failure.rawValue)
+                    Text(failure.displayTitle)
                         .font(.caption2)
                         .foregroundStyle(.orange)
                 }
 
                 if let confirmed = model.session?.lastConfirmedCaptureAt {
-                    Text("captured \(confirmed.formatted(.relative(presentation: .numeric)))")
+                    Text("Last saved \(confirmed.formatted(.relative(presentation: .named)))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
 
                 let gaps = model.session?.interruptionIntervals.count ?? 0
-                Text("chunks \(model.finalizedCount) · queued \(model.awaitingAckCount)"
-                    + (gaps > 0 ? " · gaps \(gaps)" : ""))
+                Text("\(model.finalizedCount) \(model.finalizedCount == 1 ? "clip" : "clips") · \(model.awaitingAckCount) to send"
+                    + (gaps > 0 ? " · \(gaps) \(gaps == 1 ? "gap" : "gaps")" : ""))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 

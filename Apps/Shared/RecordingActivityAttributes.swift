@@ -7,6 +7,8 @@ struct RecordingActivityAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
         enum Phase: String, Codable, Hashable {
             case recording, paused, interrupted, stopped
+            /// Reported live, but the source has gone quiet.
+            case noSignal
         }
 
         enum Source: String, Codable, Hashable {

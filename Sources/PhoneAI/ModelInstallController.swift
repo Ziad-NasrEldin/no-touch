@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import RecorderContracts
 
 /// Persisted readiness snapshot for one model descriptor. Mirrors the frozen
@@ -140,7 +141,7 @@ public actor ModelInstallController {
             // failure rather than a stalled "downloading".
             if record.state == .downloading || record.state == .verifying {
                 record.state = .failed
-                record.failureReason = "install interrupted before verification — start install again to resume"
+                record.failureReason = "The download was interrupted. Tap Install models to resume."
                 record.updatedAt = Date()
                 needsPersist = true
             } else if record.state == .ready {
@@ -164,7 +165,7 @@ public actor ModelInstallController {
                     record.progress = 0
                     record.downloadedBytes = 0
                     record.installDirectory = nil
-                    record.failureReason = "Model files were missing on disk — tap Install models to download again."
+                    record.failureReason = "Model files are missing. Tap Install models to download them again."
                     record.updatedAt = Date()
                     needsPersist = true
                 }
@@ -204,7 +205,7 @@ public actor ModelInstallController {
                 $0.progress = 0
                 $0.downloadedBytes = 0
                 $0.installDirectory = nil
-                $0.failureReason = "Model files were missing on disk — tap Install models to download again."
+                $0.failureReason = "Model files are missing. Tap Install models to download them again."
             }
             return nil
         }
@@ -332,7 +333,7 @@ public actor ModelInstallController {
         } catch is CancellationError {
             update {
                 $0.state = .failed
-                $0.failureReason = "install cancelled — partial download kept for resume"
+                $0.failureReason = "Download cancelled. Tap Install models to resume where it left off."
             }
             throw CancellationError()
         } catch {
@@ -561,7 +562,7 @@ public struct URLSessionModelDownloader: ModelContentDownloader {
 /// Completion-based `URLSessionDownloadTask` wrapper — per-byte async byte
 /// streams are far too slow for multi-hundred-MB models.
 private struct DownloadTransfer: @unchecked Sendable {
-    struct Result {
+    struct Result: Sendable {
         var file: URL
         var statusCode: Int?
     }
@@ -576,12 +577,38 @@ private struct DownloadTransfer: @unchecked Sendable {
 
     func run(progress: @Sendable @escaping (Int64) -> Void) async throws -> Result {
         final class Delegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-            var progress: (@Sendable (Int64) -> Void)?
-            var resumeOffset: Int64 = 0
-            var stagedURL: URL?
-            var statusCode: Int?
-            var finish: ((Swift.Result<DownloadTransfer.Result, Error>) -> Void)?
-            var didResume = false
+            private struct State: Sendable {
+                var stagedURL: URL?
+                var statusCode: Int?
+                var finish: (@Sendable (Swift.Result<DownloadTransfer.Result, Error>) -> Void)?
+                var didResume = false
+                var pendingResult: Swift.Result<DownloadTransfer.Result, Error>?
+            }
+
+            let progress: @Sendable (Int64) -> Void
+            let resumeOffset: Int64
+            private let lock = OSAllocatedUnfairLock(initialState: State())
+
+            init(resumeOffset: Int64, progress: @escaping @Sendable (Int64) -> Void) {
+                self.resumeOffset = resumeOffset
+                self.progress = progress
+            }
+
+            func setFinish(_ handler: @escaping @Sendable (Swift.Result<DownloadTransfer.Result, Error>) -> Void) {
+                let immediate: Swift.Result<DownloadTransfer.Result, Error>? = lock.withLock { state in
+                    if state.didResume { return nil }
+                    if let pending = state.pendingResult {
+                        state.didResume = true
+                        state.pendingResult = nil
+                        return pending
+                    }
+                    state.finish = handler
+                    return nil
+                }
+                if let immediate {
+                    handler(immediate)
+                }
+            }
 
             func urlSession(
                 _ session: URLSession,
@@ -590,7 +617,7 @@ private struct DownloadTransfer: @unchecked Sendable {
                 totalBytesWritten: Int64,
                 totalBytesExpectedToWrite: Int64
             ) {
-                progress?(totalBytesWritten + resumeOffset)
+                progress(totalBytesWritten + resumeOffset)
             }
 
             func urlSession(
@@ -603,40 +630,50 @@ private struct DownloadTransfer: @unchecked Sendable {
                     let staged = location.deletingLastPathComponent()
                         .appendingPathComponent("a1-dl-\(UUID().uuidString)")
                     try FileManager.default.moveItem(at: location, to: staged)
-                    stagedURL = staged
+                    lock.withLock { $0.stagedURL = staged }
                 } catch {
                     complete(.failure(error))
                 }
             }
 
             func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-                statusCode = (task.response as? HTTPURLResponse)?.statusCode
+                let code = (task.response as? HTTPURLResponse)?.statusCode
+                let staged = lock.withLock { state -> URL? in
+                    state.statusCode = code
+                    return state.stagedURL
+                }
                 if let error {
                     complete(.failure(error))
-                } else if let stagedURL {
-                    complete(.success(.init(file: stagedURL, statusCode: statusCode)))
+                } else if let staged {
+                    complete(.success(.init(file: staged, statusCode: code)))
                 } else {
                     complete(.failure(PhoneAIError.verificationFailed("download produced no file")))
                 }
             }
 
             private func complete(_ result: Swift.Result<DownloadTransfer.Result, Error>) {
-                guard !didResume else { return }
-                didResume = true
-                finish?(result)
+                let handler: (@Sendable (Swift.Result<DownloadTransfer.Result, Error>) -> Void)? = lock.withLock { state in
+                    guard !state.didResume else { return nil }
+                    if let finish = state.finish {
+                        state.didResume = true
+                        state.finish = nil
+                        return finish
+                    }
+                    state.pendingResult = result
+                    return nil
+                }
+                handler?(result)
             }
         }
 
-        let delegate = Delegate()
-        delegate.resumeOffset = resumeOffset
-        delegate.progress = { written in
+        let delegate = Delegate(resumeOffset: resumeOffset) { written in
             Task.detached { progress(written) }
         }
         let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
         let task = session.downloadTask(with: request)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                delegate.finish = { result in
+                delegate.setFinish { result in
                     session.finishTasksAndInvalidate()
                     continuation.resume(with: result)
                 }

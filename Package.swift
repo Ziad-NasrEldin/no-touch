@@ -40,6 +40,10 @@ let package = Package(
         .target(
             name: "PhoneIntegration",
             dependencies: ["RecorderContracts", "AudioCapture", "PhoneAI", "PhoneStorage"]
+        ),
+        .testTarget(
+            name: "SessionLifetimeTests",
+            dependencies: ["RecorderContracts", "AudioCapture", "WatchCapture", "PhoneStorage"]
         )
     ]
 )

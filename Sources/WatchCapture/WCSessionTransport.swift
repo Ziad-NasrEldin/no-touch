@@ -45,15 +45,40 @@ final class WCSessionTransport: NSObject, WatchChunkTransport, WCSessionDelegate
         for sink in sinks { sink.yield(event) }
     }
 
+    func activateSynchronously() {
+        guard WCSession.isSupported() else { return }
+        session.delegate = self
+        session.activate()
+    }
+
     func activate() async throws {
         guard WCSession.isSupported() else { throw TransportError.unsupported }
         session.delegate = self
         session.activate()
     }
 
+    func outstandingChunkIDs() -> Set<UUID> {
+        guard session.activationState == .activated else { return [] }
+        var ids = Set<UUID>()
+        for transfer in session.outstandingFileTransfers {
+            if let raw = transfer.file.metadata?["chunkID"] as? String,
+               let id = UUID(uuidString: raw) {
+                ids.insert(id)
+            }
+        }
+        return ids
+    }
+
     func send(fileAt url: URL, chunk: AudioChunkMetadata) async throws {
         guard session.activationState == .activated else { throw TransportError.notActivated }
-        let chunkJSON = try? JSONEncoder().encode(chunk)
+        // Keep raw device uptime local. The paired phone can use the
+        // sequence number and wall timestamps, with elapsed timing per chunk.
+        var transferChunk = chunk
+        transferChunk.integrity.monotonicStartSeconds = 0
+        transferChunk.integrity.monotonicEndSeconds = max(
+            0, chunk.integrity.monotonicEndSeconds - chunk.integrity.monotonicStartSeconds
+        )
+        let chunkJSON = try? JSONEncoder().encode(transferChunk)
         var metadata: [String: Any] = [
             "chunkID": chunk.id.uuidString,
             "sessionID": chunk.sessionID.uuidString,

@@ -1,0 +1,650 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>No Touch — Crash Audit</title>
+<style>
+  :root {
+    --r: var(--radius, 10px);
+    --sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif);
+    --mono: var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace);
+    --fg: var(--foreground, #18181b);
+    --fg-muted: var(--muted-foreground, #71717a);
+    --surface: var(--card, rgba(127, 127, 127, 0.06));
+    --surface-2: var(--secondary, rgba(127, 127, 127, 0.1));
+    --line: var(--border, rgba(127, 127, 127, 0.22));
+    --code-bg: var(--code-background, rgba(127, 127, 127, 0.13));
+    --p0: var(--destructive, #ef4444);
+    --p0-bg: var(--destructive-surface, rgba(239, 68, 68, 0.12));
+    --p1: var(--warning, #f59e0b);
+    --p1-bg: var(--warning-surface, rgba(245, 158, 11, 0.13));
+    --p2: var(--info, #3b82f6);
+    --p2-bg: var(--accent-surface, rgba(59, 130, 246, 0.12));
+    --ok: var(--success, #22c55e);
+    --brand: var(--primary, #6366f1);
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--sans);
+    color: var(--fg);
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  /* Summary strip */
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .stat {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    padding: 12px 14px;
+  }
+  .stat-num {
+    font-size: 24px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+  }
+  .stat-label {
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    margin-top: 3px;
+  }
+  .c-p0 { color: var(--p0); }
+  .c-p1 { color: var(--p1); }
+  .c-p2 { color: var(--p2); }
+
+  /* Crash chain visual */
+  .flow-box {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    padding: 16px;
+  }
+  .section-kicker {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--fg-muted);
+    margin: 0 0 10px 0;
+  }
+  .flow {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .step {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px;
+    position: relative;
+    min-width: 0;
+  }
+  code {
+    font-family: var(--mono);
+    font-size: 0.92em;
+    overflow-wrap: anywhere;
+  }
+  .step.danger {
+    background: var(--p0-bg);
+    border-color: color-mix(in srgb, var(--p0) 35%, transparent);
+  }
+  .step-num {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: var(--fg-muted);
+    margin-bottom: 4px;
+  }
+  .step.danger .step-num { color: var(--p0); }
+  .step-title {
+    font-size: 12.5px;
+    font-weight: 650;
+    margin-bottom: 3px;
+  }
+  .step-sub {
+    font-size: 11px;
+    color: var(--fg-muted);
+    line-height: 1.35;
+  }
+
+  /* Filter toolbar */
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .pill {
+    appearance: none;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 550;
+    padding: 5px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: opacity 0.12s ease, border-color 0.12s ease;
+  }
+  .pill:hover { opacity: 0.85; }
+  .pill.active {
+    background: var(--fg);
+    color: var(--background, #fff);
+    border-color: var(--fg);
+  }
+  .toggle-all {
+    appearance: none;
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--fg-muted);
+    font-family: var(--sans);
+    font-size: 11.5px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  .toggle-all:hover { color: var(--fg); }
+
+  /* Issue list */
+  .list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    overflow: hidden;
+  }
+  .card[data-sev="P0"] { border-left: 3px solid var(--p0); }
+  .card[data-sev="P1"] { border-left: 3px solid var(--p1); }
+  .card[data-sev="P2"] { border-left: 3px solid var(--p2); }
+
+  .card-head {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 0;
+    color: inherit;
+    font-family: inherit;
+    padding: 12px 14px;
+    cursor: pointer;
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    gap: 10px;
+    align-items: start;
+  }
+  .badge {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 6px;
+    letter-spacing: 0.03em;
+    margin-top: 2px;
+    white-space: nowrap;
+  }
+  .b-p0 { background: var(--p0-bg); color: var(--p0); }
+  .b-p1 { background: var(--p1-bg); color: var(--p1); }
+  .b-p2 { background: var(--p2-bg); color: var(--p2); }
+
+  .head-main { min-width: 0; }
+  .card-title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .card-title {
+    font-size: 13.5px;
+    font-weight: 650;
+  }
+  .tag {
+    font-size: 10.5px;
+    color: var(--fg-muted);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    padding: 1px 6px;
+    border-radius: 999px;
+  }
+  .crash-sig {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--p0);
+  }
+  .card[data-sev="P1"] .crash-sig { color: var(--p1); }
+  .card[data-sev="P2"] .crash-sig { color: var(--p2); }
+
+  .tldr {
+    font-size: 12.5px;
+    color: var(--fg-muted);
+    margin-top: 4px;
+  }
+  .chev {
+    font-size: 12px;
+    color: var(--fg-muted);
+    margin-top: 2px;
+    transition: transform 0.15s ease;
+    user-select: none;
+  }
+  .card.open .chev { transform: rotate(90deg); }
+
+  .card-body {
+    display: none;
+    padding: 0 14px 14px 14px;
+    border-top: 1px solid var(--line);
+  }
+  .card.open .card-body { display: block; }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-top: 10px;
+  }
+  .detail-block {
+    background: var(--surface-2);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .detail-label {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--fg-muted);
+    margin-bottom: 4px;
+  }
+  .detail-label.fix { color: var(--ok); }
+  .detail-text {
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .files {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
+  }
+  .file-chip {
+    font-family: var(--mono);
+    font-size: 11px;
+    background: var(--code-bg);
+    padding: 2px 7px;
+    border-radius: 5px;
+    color: var(--fg);
+  }
+
+  /* Fix plan footer */
+  .plan {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    padding: 16px;
+  }
+  .plan-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .phase {
+    background: var(--surface-2);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .phase-title {
+    font-size: 12px;
+    font-weight: 700;
+    margin-bottom: 5px;
+  }
+  .phase ul {
+    margin: 0;
+    padding-left: 16px;
+    font-size: 11.5px;
+    color: var(--fg-muted);
+  }
+  .phase li { margin-bottom: 3px; }
+
+  .hidden { display: none !important; }
+
+  @media (max-width: 600px) {
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .flow { grid-template-columns: 1fr; }
+    .grid-2 { grid-template-columns: 1fr; }
+    .plan-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- KPI Summary -->
+  <div class="stats">
+    <div class="stat">
+      <div class="stat-num c-p0">6</div>
+      <div class="stat-label">P0 · Crashes during normal recording</div>
+    </div>
+    <div class="stat">
+      <div class="stat-num c-p1">4</div>
+      <div class="stat-label">P1 · High-risk stalls &amp; data races</div>
+    </div>
+    <div class="stat">
+      <div class="stat-num c-p2">3</div>
+      <div class="stat-label">P2 · Long-session &amp; edge traps</div>
+    </div>
+    <div class="stat">
+      <div class="stat-num">13</div>
+      <div class="stat-label">Total audited issues (iOS + Watch)</div>
+    </div>
+  </div>
+
+  <!-- Why It Dies While Just Recording -->
+  <div class="flow-box">
+    <div class="section-kicker">Why the app dies while "just recording normally"</div>
+    <div class="flow">
+      <div class="step">
+        <div class="step-num">1 · Every 60s</div>
+        <div class="step-title">Chunk seals in background</div>
+        <div class="step-sub"><code>canDrainNow</code> stays <code>true</code> while recording, kicking AI drain + full UI reload every minute.</div>
+      </div>
+      <div class="step">
+        <div class="step-num">2 · Never unloads</div>
+        <div class="step-title">WhisperKit holds ~1.2 GB+</div>
+        <div class="step-sub">90s idle-unload timer resets every 60s. App lacks the increased-memory entitlement.</div>
+      </div>
+      <div class="step">
+        <div class="step-num">3 · Lock / Route / BG</div>
+        <div class="step-title">GPU / BGTask / Audio clash</div>
+        <div class="step-sub">MLX or SpeakerKit hits GPU in background; BGTask misses expiration; route changes throw Obj-C exceptions.</div>
+      </div>
+      <div class="step danger">
+        <div class="step-num">4 · Instant Death</div>
+        <div class="step-title">Jetsam SIGKILL or SIGABRT</div>
+        <div class="step-sub">iOS kills the app silently. Next launch logs <code>.unrecoverableTermination</code>.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Filters -->
+  <div class="toolbar">
+    <div class="pills" id="sev-filters">
+      <button class="pill active" data-sev="ALL">All (13)</button>
+      <button class="pill" data-sev="P0">P0 Critical (6)</button>
+      <button class="pill" data-sev="P1">P1 High (4)</button>
+      <button class="pill" data-sev="P2">P2 Edge (3)</button>
+    </div>
+    <div class="pills" id="plat-filters">
+      <button class="pill active" data-plat="ALL">All platforms</button>
+      <button class="pill" data-plat="iPhone">iPhone</button>
+      <button class="pill" data-plat="Watch">Watch</button>
+      <button class="pill" data-plat="Shared">Shared</button>
+      <button class="toggle-all" id="toggle-all">Expand all</button>
+    </div>
+  </div>
+
+  <!-- Issue Cards -->
+  <div class="list" id="issues"></div>
+
+  <!-- Fix Order -->
+  <div class="plan">
+    <div class="section-kicker">Recommended Fix Order</div>
+    <div class="plan-grid">
+      <div class="phase">
+        <div class="phase-title c-p0">Wave 1 · Stop the Kills</div>
+        <ul>
+          <li>Disable AI drains during background recording; add increased-memory entitlement</li>
+          <li>Re-check foreground before every MLX call + cancel drain on <code>.inactive</code>/<code>.background</code></li>
+          <li>Register <code>BGTaskScheduler</code> &amp; <code>WCSession</code> in <code>AppDelegate</code></li>
+          <li>Complete <code>BGProcessingTask</code> immediately in <code>expirationHandler</code></li>
+        </ul>
+      </div>
+      <div class="phase">
+        <div class="phase-title c-p1">Wave 2 · Thread &amp; Audio Safety</div>
+        <ul>
+          <li>Lock/isolate <code>JSONEncoder</code> in diagnostics &amp; Watch relay</li>
+          <li>Fix <code>BackgroundKeepAlive</code> route-change crash + audio-session race</li>
+          <li>Pause UI archive reloads while backgrounded</li>
+          <li>Add audio route-change handling + dedupe Watch <code>outstandingFileTransfers</code></li>
+        </ul>
+      </div>
+      <div class="phase">
+        <div class="phase-title c-p2">Wave 3 · Long-Day Hardening</div>
+        <ul>
+          <li>Window <code>AVQueuePlayer</code> to 2–3 clips ahead (avoid 256 FD limit)</li>
+          <li>Guard negative speaker ID modulo + safe dict keys</li>
+          <li>Set explicit file protection on SQLite + trim internal diagnostics</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+const ISSUES = [
+  {
+    id: 1, sev: "P0", plat: "iPhone",
+    title: "Background Jetsam OOM kills during live recording",
+    sig: "EXC_RESOURCE / Jetsam SIGKILL",
+    tldr: "WhisperKit (~1–1.5 GB) loads in the background every 60s and never unloads (90s timer resets every minute), with no increased-memory entitlement.",
+    why: "canDrainNow returns true whenever iPhone is recording or BackgroundKeepAlive is running—even while backgrounded. Each 60s chunk cancels the 90s idle-unload timer, keeping Whisper large-v3 Turbo resident permanently. scheduleDrain() also never re-checks canDrainNow() after iteration 1. PhoneRecorderApp has no .entitlements file (missing com.apple.developer.kernel.increased-memory-limit).",
+    fix: "Defer transcription while backgrounded during live recording (queue durably; drain in foreground or bounded BG task with immediate unload). Re-check canDrainNow() every loop iteration and add the increased-memory-limit entitlement.",
+    files: ["PhoneRecorderApp.swift:105-112", "SessionCoordinator.swift:60,410-458,805-824", "project.pbxproj:516-561"]
+  },
+  {
+    id: 2, sev: "P0", plat: "iPhone",
+    title: "Metal / GPU background execution crash (MLX & SpeakerKit)",
+    sig: "SIGABRT · BackgroundExecutionNotPermitted",
+    tldr: "Locking the phone during Phase 2/3 lets MLX submit GPU commands in background; memory warnings touch MLX Metal in background; SpeakerKit allows GPU.",
+    why: "allowsTextModel() is checked only once before running up to 8 MLX boundary reviews + 24 MLX summary jobs, and treats .inactive (locking screen) as allowed. didReceiveMemoryWarningNotification calls MLX.Memory.clearCache() even when MLX was never loaded. SpeakerKit's PyannoteConfig leaves CoreML compute units at .all (includes GPU).",
+    fix: "Require applicationState == .active before every MLX call, cancel active MLX drains on .inactive/.background, only call MLX.Memory.clearCache() if container != nil, and pin SpeakerKit + WhisperKit prefillCompute to .cpuAndNeuralEngine.",
+    files: ["SessionCoordinator.swift:88-96,451-527", "PhoneRecorderApp.swift:117-119,502-514", "MLXIntegration.swift:41-90", "WhisperKitIntegration.swift:54-58,164-176"]
+  },
+  {
+    id: 3, sev: "P0", plat: "iPhone",
+    title: "BGTaskScheduler.register called lazily in @StateObject",
+    sig: "NSInternalInconsistencyException · SIGABRT",
+    tldr: "Registering the BGProcessingTask inside PhoneRecorderModel.init() crashes on background launches after didFinishLaunching returns.",
+    why: "@StateObject initializes lazily when WindowGroup evaluates, not during app launch. When iOS wakes the app in the background (BGTask or WatchConnectivity), BGTaskScheduler.shared.register asserts that all launch handlers must be registered before didFinishLaunching finishes. WCSession delegate binding is also delayed inside an async Task.",
+    fix: "Register BGTaskScheduler and bind WCSession.default.delegate synchronously inside a UIApplicationDelegateAdaptor's didFinishLaunchingWithOptions.",
+    files: ["PhoneRecorderApp.swift:135-137,193-195,564", "BackgroundAnalysisScheduler.swift:37-48"]
+  },
+  {
+    id: 4, sev: "P0", plat: "iPhone",
+    title: "BGProcessingTask expiration misses deadline → watchdog kill",
+    sig: "0x8badf00d · RunningBoard Kill",
+    tldr: "expirationHandler only cancels the Task and waits for 5–30s WhisperKit inference to unwind before calling setTaskCompleted.",
+    why: "WhisperKit.transcribe() and SpeakerKit.diarize() do not abort promptly on Task.cancel(), and acquireDrainSlot() isn't cancellation-aware. Waiting for processAnalysisQueue() to return before calling setTaskCompleted exceeds iOS's short expiration grace window, causing RunningBoard to kill the whole app.",
+    fix: "Use an atomic once-guard so expirationHandler calls drain.cancel(), reschedules remaining work, and calls task.setTaskCompleted(success: false) immediately.",
+    files: ["BackgroundAnalysisScheduler.swift:70-101", "SessionCoordinator.swift:652-658", "WhisperKitIntegration.swift:105,176"]
+  },
+  {
+    id: 5, sev: "P0", plat: "Shared",
+    title: "Thread-unsafe shared JSONEncoder called outside locks",
+    sig: "EXC_BAD_ACCESS · Heap Corruption",
+    tldr: "CaptureDiagnostics and Watch SessionSyncRelay call shared JSONEncoder.encode() concurrently from multiple threads without locking.",
+    why: "CaptureDiagnostics.emit() calls encoder.encode(event) (with .iso8601) before lock.lock() from capture, transfer, and MainActor threads every few seconds. Watch's SessionSyncRelay.deliver() does the same from MainActor (send) and WatchTransferService (flush). JSONEncoder is not thread-safe for concurrent encodes.",
+    fix: "Move encoding inside the lock or allocate a local JSONEncoder inside emit()/deliver().",
+    files: ["CaptureDiagnostics.swift:19,57-60", "WatchRecorderApp.swift:135-166"]
+  },
+  {
+    id: 6, sev: "P0", plat: "iPhone",
+    title: "Uncaught Obj-C NSException in BackgroundKeepAlive on route changes",
+    sig: "NSException · SIGABRT (DEBUG builds)",
+    tldr: "AirPods/Bluetooth route changes invalidate AVAudioEngine; restarting without rebuilding throws an Obj-C NSException Swift cannot catch.",
+    why: "BackgroundKeepAlive connects an 8 kHz mono player to mainMixerNode and never observes AVAudioEngineConfigurationChangeNotification. Route changes invalidate the graph; engine.start()/player.play() throws an uncatchable Obj-C exception. Also races with PhoneCaptureService.startSession() via LiveRecordingStatus.syncActivity() to hijack/deactivate AVAudioSession.",
+    fix: "Observe AVAudioEngineConfigurationChangeNotification to rebuild the graph, guard against active/activating phone capture, or remove the silent-audio hack.",
+    files: ["BackgroundKeepAlive.swift:72-107", "LiveRecordingStatus.swift:244-265"]
+  },
+  {
+    id: 7, sev: "P1", plat: "iPhone",
+    title: "Full-archive UI reload runs on MainActor in the background every minute",
+    sig: "RAM Spikes / Watchdog Stall",
+    tldr: "RecordingsView & PhoneRecorderModel reload every session, chunk, and transcript in history on every chunk/analysis notification—even while backgrounded.",
+    why: "Tab 0 (RecordingsView) stays subscribed to chunkDidArrive and analysisDidChange in background, running RecordingsLibrary.performLoad on @MainActor. PhoneRecorderModel.refresh() also fires undebounced concurrent N+1 SQLite queries on every notification.",
+    fix: "Skip UI reloads when scenePhase != .active (reloads already run on .active), move archive mapping off @MainActor, and coalesce refresh().",
+    files: ["RecordingsView.swift:111-238,866-871", "PhoneRecorderApp.swift:166-178,244-273"]
+  },
+  {
+    id: 8, sev: "P1", plat: "Shared",
+    title: "Audio capture route-change, media-reset & startSession race gaps",
+    sig: "Silent Recording Drop / Stuck Interrupted",
+    tldr: "No routeChangeNotification observer, mediaServicesWereReset never auto-recovers (and missing on Watch), and concurrent startSession wipes state.",
+    why: "AVChunkRecorder sets .record without .allowBluetooth or route-change handling; mediaServicesWereReset yields .interruptionBegan with no .interruptionEnded; interruptionStream is a single-consumer static AsyncStream; startSession() resets session/finalized before checking isActivating; beginChunk() failure leaks an active AVAudioSession.",
+    fix: "Handle route changes & media-service resets with bounded recovery on both iOS/watchOS, make interruptionEvents() multicast, check isActivating before mutating session, and deactivate audio session on beginChunk error.",
+    files: ["CaptureEngine.swift:88-145", "ChunkedCaptureService.swift:205-210,370-372,495-525"]
+  },
+  {
+    id: 9, sev: "P1", plat: "iPhone",
+    title: "Unsynchronized @unchecked Sendable relays & Live Activity reentrancy",
+    sig: "Data Race / Continuation Misuse",
+    tldr: "DownloadTransfer.Delegate lacks locking around continuation resume; ChunkHandoffRelay/DrainKickRelay mutate unsynchronized; syncActivity spawns duplicate Live Activities.",
+    why: "DownloadTransfer.Delegate accesses didResume/finish across URLSession delegate queue and caller thread without a lock (double resume traps fatally). LiveRecordingStatus.syncActivity() suspends across await before assigning activityID, letting concurrent calls start duplicate activities.",
+    fix: "Guard DownloadTransfer.Delegate and late-bound relays with OSAllocatedUnfairLock; serialize or coalesce LiveRecordingStatus.syncActivity().",
+    files: ["ModelInstallController.swift:578-647", "PhoneCaptureService.swift:208-213", "SessionCoordinator.swift:947-950", "LiveRecordingStatus.swift:238-293"]
+  },
+  {
+    id: 10, sev: "P1", plat: "Watch",
+    title: "Duplicate WCSession.transferFile queue explosion on Watch relaunch",
+    sig: "Watch Storage/Battery Exhaustion",
+    tldr: "Relaunching Watch demotes all inFlight chunks to queued and re-sends them without checking WCSession.default.outstandingFileTransfers.",
+    why: "WCSession persists outstandingFileTransfers across Watch app relaunches in the OS daemon. Demoting every inFlight entry on init causes duplicate transfers to pile up across crashes/restarts while disconnected from iPhone.",
+    fix: "Inspect WCSession.default.outstandingFileTransfers on activation and skip re-sending chunkIDs already queued in WatchConnectivity.",
+    files: ["WatchTransferService.swift:96-104", "WCSessionTransport.swift:54-75"]
+  },
+  {
+    id: 11, sev: "P2", plat: "iPhone",
+    title: "Negative speaker ID causes index-out-of-bounds crash",
+    sig: "Fatal error: Index out of range",
+    tldr: "TranscriptSection.color() computes Self.palette[id % Self.palette.count], which traps if speakerID < 0.",
+    why: "In Swift, % keeps the dividend's sign (-1 % 7 == -1). Any negative speaker ID from diarization immediately crashes the transcript view.",
+    fix: "Use Self.palette[abs(id) % Self.palette.count] (or guard id >= 0).",
+    files: ["RecordingsView.swift:1409-1412"]
+  },
+  {
+    id: 12, sev: "P2", plat: "iPhone",
+    title: "File-descriptor exhaustion (EMFILE) on hours-long playback/export",
+    sig: "EMFILE (>256 FDs) / Media OOM",
+    tldr: "Playing or exporting a long recording opens all ~480 1-minute AVPlayerItem/AVURLAsset files at once.",
+    why: "Back-to-back clips (gap ≤ 15s) merge into one RecordingItem. ChunkPlayer.buildQueue creates an AVPlayerItem for every chunk simultaneously; RecordingExporter inserts all AVURLAssets into one AVMutableComposition.",
+    fix: "Buffer only 2–3 upcoming AVPlayerItems in AVQueuePlayer and enqueue the next item as each finishes; batch/stream long audio exports.",
+    files: ["RecordingsView.swift:605-614,1509-1517"]
+  },
+  {
+    id: 13, sev: "P2", plat: "Shared",
+    title: "SQLite protection, unbounded internal diagnostics & unsafe dict/cast",
+    sig: "0xdead10cc / Fatal Trap Risk",
+    tldr: "emitDiag never trims diagnostics; SQLite/WAL files lack explicit protection attributes; several Dictionary(uniqueKeysWithValues:) & AVAudioFrameCount casts can trap.",
+    why: "Internal emitDiag() skips diagnosticsSinceTrim. ArchiveFileLayout sets file protection on root/chunks but not explicitly on archive.sqlite3/-wal/-shm. Duplicate IDs in Dictionary(uniqueKeysWithValues:) or non-finite sampleRate in AudioChunkDecoder trap fatally.",
+    fix: "Trim diagnostics from emitDiag too, apply .completeUntilFirstUserAuthentication to SQLite files, use uniquingKeysWith, and guard sampleRate.isFinite.",
+    files: ["SQLiteArchiveStore.swift:1237-1248", "ArchivePaths.swift:71-96", "AudioDecoding.swift:56", "RecordingsView.swift:126,195"]
+  }
+];
+
+const listEl = document.getElementById("issues");
+let activeSev = "ALL";
+let activePlat = "ALL";
+let allExpanded = false;
+
+function render() {
+  listEl.innerHTML = "";
+  for (const item of ISSUES) {
+    const sevOk = activeSev === "ALL" || item.sev === activeSev;
+    const platOk = activePlat === "ALL" || item.plat === activePlat;
+    const card = document.createElement("div");
+    card.className = "card" + (allExpanded ? " open" : "") + (!sevOk || !platOk ? " hidden" : "");
+    card.dataset.sev = item.sev;
+    card.dataset.plat = item.plat;
+
+    const badgeClass = item.sev === "P0" ? "b-p0" : item.sev === "P1" ? "b-p1" : "b-p2";
+    const filesHtml = item.files.map(f => `<span class="file-chip">${f}</span>`).join("");
+
+    card.innerHTML = `
+      <button class="card-head" type="button" aria-expanded="${allExpanded}">
+        <span class="badge ${badgeClass}">${item.sev} · #${item.id}</span>
+        <div class="head-main">
+          <div class="card-title-row">
+            <span class="card-title">${item.title}</span>
+            <span class="tag">${item.plat}</span>
+            <span class="crash-sig">${item.sig}</span>
+          </div>
+          <div class="tldr">${item.tldr}</div>
+        </div>
+        <span class="chev">▸</span>
+      </button>
+      <div class="card-body">
+        <div class="grid-2">
+          <div class="detail-block">
+            <div class="detail-label">Root Cause</div>
+            <div class="detail-text">${item.why}</div>
+          </div>
+          <div class="detail-block">
+            <div class="detail-label fix">Fix</div>
+            <div class="detail-text">${item.fix}</div>
+          </div>
+        </div>
+        <div class="files">${filesHtml}</div>
+      </div>
+    `;
+
+    const btn = card.querySelector(".card-head");
+    btn.addEventListener("click", () => {
+      const open = card.classList.toggle("open");
+      btn.setAttribute("aria-expanded", String(open));
+    });
+    listEl.appendChild(card);
+  }
+}
+
+document.getElementById("sev-filters").addEventListener("click", e => {
+  const b = e.target.closest(".pill");
+  if (!b) return;
+  activeSev = b.dataset.sev;
+  document.querySelectorAll("#sev-filters .pill").forEach(el => el.classList.toggle("active", el === b));
+  render();
+});
+
+document.getElementById("plat-filters").addEventListener("click", e => {
+  const b = e.target.closest(".pill");
+  if (!b) return;
+  activePlat = b.dataset.plat;
+  document.querySelectorAll("#plat-filters .pill").forEach(el => el.classList.toggle("active", el === b));
+  render();
+});
+
+document.getElementById("toggle-all").addEventListener("click", e => {
+  allExpanded = !allExpanded;
+  e.target.textContent = allExpanded ? "Collapse all" : "Expand all";
+  render();
+});
+
+render();
+</script>
+</body>
+</html>

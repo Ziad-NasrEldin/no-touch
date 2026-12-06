@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RecorderContracts
 import PhoneAI
 import PhoneStorage
@@ -40,7 +41,8 @@ public actor SessionCoordinator {
     private var drainScheduled = false
     private var drainAgain = false
     private var drainInFlight = false
-    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
+    private var activeAutomaticDrainTask: Task<Void, Never>?
+    private var drainWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
     /// Gate for opportunistic drains (chunk-arrival kicks, foreground
     /// activation). The app returns false while it is in the background so
     /// GPU/ANE-heavy inference never starts during a short WatchConnectivity
@@ -53,6 +55,7 @@ public actor SessionCoordinator {
     /// foreground. Defaults to false until explicitly configured so Metal
     /// inference can never fire during a background startup race.
     private var allowsTextModel: @Sendable () async -> Bool
+    private let textModelPolicyRelay: AsyncBoolPolicyRelay?
 
     private var speechModelMayBeLoaded = false
     private var textModelMayBeLoaded = false
@@ -71,6 +74,7 @@ public actor SessionCoordinator {
         self.canDrainNow = canDrainNow
         self.onDeferredWork = onDeferredWork
         self.allowsTextModel = allowsTextModel
+        self.textModelPolicyRelay?.set(allowsTextModel)
     }
 
     #if os(iOS) && canImport(WatchConnectivity)
@@ -146,6 +150,7 @@ public actor SessionCoordinator {
     }()
 
     deinit {
+        activeAutomaticDrainTask?.cancel()
         speechIdleUnloadTask?.cancel()
     }
 
@@ -189,14 +194,23 @@ public actor SessionCoordinator {
         }
 
         let gate = ModelExecutionGate()
+        let textPolicyRelay = AsyncBoolPolicyRelay(initial: allowsTextModel)
         let diagnostics: @Sendable (DiagnosticsEvent) -> Void = { event in
             Task { await store.record(event) }
         }
         let transcriber = try PhoneAI.makeSpeechAdapter(
-            descriptor: speechDescriptor, modelsRoot: root, gate: gate, diagnostics: diagnostics
+            descriptor: speechDescriptor,
+            modelsRoot: root,
+            gate: gate,
+            allowsSpeakerDiarization: { await textPolicyRelay.evaluate() },
+            diagnostics: diagnostics
         )
         let intelligence = try PhoneAI.makeTextAdapter(
-            descriptor: textDescriptor, modelsRoot: root, gate: gate, diagnostics: diagnostics
+            descriptor: textDescriptor,
+            modelsRoot: root,
+            gate: gate,
+            canExecuteModel: { await textPolicyRelay.evaluate() },
+            diagnostics: diagnostics
         )
         let coordinator = SessionCoordinator(
             receiveService: receiveService,
@@ -205,13 +219,14 @@ public actor SessionCoordinator {
             intelligence: intelligence,
             canDrainNow: canDrainNow,
             onDeferredWork: onDeferredWork,
-            allowsTextModel: allowsTextModel
+            allowsTextModel: allowsTextModel,
+            textModelPolicyRelay: textPolicyRelay
         )
         // Late-bind the kick — the receive hook is constructed before the
         // coordinator exists. A fired kick schedules one bounded drain
         // (coalesced with any pass already running). A kick dropped before
         // binding is harmless: `activate()` drains regardless.
-        drainKick.handler = { [weak coordinator] in coordinator?.kickProcessing() }
+        drainKick.set { [weak coordinator] in coordinator?.kickProcessing() }
         return coordinator
     }
 
@@ -234,6 +249,7 @@ public actor SessionCoordinator {
         self.canDrainNow = canDrainNow
         self.onDeferredWork = onDeferredWork
         self.allowsTextModel = allowsTextModel
+        self.textModelPolicyRelay = nil
         self.runner = AnalysisJobRunner(dependencies: .init(
             archive: store,
             transcriber: transcriber,
@@ -250,6 +266,52 @@ public actor SessionCoordinator {
         ))
         #if os(iOS) && canImport(WatchConnectivity)
         self.transport = WatchConnectivityReceiveTransport(receiveService: receiveService)
+        #endif
+    }
+
+    private init(
+        receiveService: PhoneReceiveService,
+        store: SQLiteArchiveStore,
+        transcriber: SpeechTranscriptionAdapter,
+        intelligence: TextIntelligenceAdapter,
+        canDrainNow: @escaping @Sendable () async -> Bool,
+        onDeferredWork: @escaping @Sendable () -> Void,
+        allowsTextModel: @escaping @Sendable () async -> Bool,
+        textModelPolicyRelay: AsyncBoolPolicyRelay
+    ) {
+        self.receiveService = receiveService
+        self.store = store
+        self.transcriber = transcriber
+        self.intelligence = intelligence
+        self.canDrainNow = canDrainNow
+        self.onDeferredWork = onDeferredWork
+        self.allowsTextModel = allowsTextModel
+        self.textModelPolicyRelay = textModelPolicyRelay
+        self.runner = AnalysisJobRunner(dependencies: .init(
+            archive: store,
+            transcriber: transcriber,
+            intelligence: intelligence,
+            audioFileResolver: { [store] metadata in
+                try? await store.audioFileURL(chunkID: metadata.id)
+            },
+            chunkMetadataResolver: { [store] id in
+                try? await store.chunkMetadata(id: id)
+            },
+            diagnostics: { [store] event in
+                Task { await store.record(event) }
+            }
+        ))
+        #if os(iOS) && canImport(WatchConnectivity)
+        self.transport = WatchConnectivityReceiveTransport(receiveService: receiveService)
+        #endif
+    }
+
+    /// Synchronously binds `WCSession.default.delegate` and activates
+    /// WatchConnectivity. Call from `application(_:didFinishLaunchingWithOptions:)`
+    /// so headless background wakes never miss incoming deliveries.
+    public nonisolated func activateTransportSynchronously() {
+        #if os(iOS) && canImport(WatchConnectivity)
+        _ = transport.activate()
         #endif
     }
 
@@ -311,13 +373,37 @@ public actor SessionCoordinator {
     /// `UIApplication.didReceiveMemoryWarningNotification` on iOS; other
     /// embedders can call it directly from their own pressure seam.
     /// Job outcomes are unaffected — only residency drops.
+    /// Cancels any active opportunistic drain and unloads resident models
+    /// when the app resigns active or enters the background. Prevents Metal
+    /// background execution crashes (MLX) and background Jetsam OOM kills
+    /// (WhisperKit) without setting the runner's permanent `cancelled` flag.
+    public func pauseForBackground() async {
+        activeAutomaticDrainTask?.cancel()
+        activeAutomaticDrainTask = nil
+        drainAgain = false
+        speechIdleUnloadTask?.cancel()
+        speechIdleUnloadTask = nil
+        if speechModelMayBeLoaded {
+            await transcriber.unloadEngine()
+            speechModelMayBeLoaded = false
+        }
+        if textModelMayBeLoaded {
+            await intelligence.unloadEngine()
+            textModelMayBeLoaded = false
+        }
+    }
+
     public func releaseModelMemory(reason: String = "memory_pressure") async {
         speechIdleUnloadTask?.cancel()
         speechIdleUnloadTask = nil
-        await transcriber.unloadEngine()
-        speechModelMayBeLoaded = false
-        await intelligence.unloadEngine()
-        textModelMayBeLoaded = false
+        if speechModelMayBeLoaded {
+            await transcriber.unloadEngine()
+            speechModelMayBeLoaded = false
+        }
+        if textModelMayBeLoaded {
+            await intelligence.unloadEngine()
+            textModelMayBeLoaded = false
+        }
         await emit(.warning, "integration.models_unloaded", ["reason": reason])
     }
 
@@ -403,7 +489,7 @@ public actor SessionCoordinator {
         maxJobsPerKind: Int = 24,
         isManual: Bool = false
     ) async -> DrainSummary {
-        await acquireDrainSlot()
+        guard await acquireDrainSlot() else { return DrainSummary() }
         defer { releaseDrainSlot() }
         if Task.isCancelled { return DrainSummary() }
 
@@ -445,11 +531,11 @@ public actor SessionCoordinator {
         }
 
         // Phases 2–3 need the GPU-backed text model; when it isn't allowed
-        // (app backgrounded) they wait for the next foreground pass. Keep
-        // WhisperKit warm across 1-minute live chunks and unload only once
-        // idle (or on memory/thermal pressure).
+        // (app backgrounded or inactive) they wait for the next foreground pass.
+        // Also unload WhisperKit immediately when backgrounded so we never
+        // hold ~1+ GB resident in the background across Jetsam checks.
         guard await allowsTextModel() else {
-            scheduleSpeechIdleUnloadIfNeeded()
+            await unloadSpeechEngineIfLoaded()
             await emit(.info, "integration.drain_completed", [
                 "transcription_jobs": "\(summary.transcriptionJobs)",
                 "text_phases": "deferred_background",
@@ -478,12 +564,15 @@ public actor SessionCoordinator {
             }
         }
         for sessionID in regroupSet where !Task.isCancelled {
+            guard await allowsTextModel() else { break }
             if !isManual, !(await canContinueAutomaticWork()) { break }
             do {
                 let enqueued = try await regroup(sessionID: sessionID, includeProvisional: isManual)
                 summary.regroupedSessions += 1
                 summary.enqueuedIntelligence += enqueued
                 notifyAnalysisDidChange()
+            } catch is CancellationError {
+                break
             } catch {
                 await emit(.error, "integration.regroup_error", [
                     "session_id": sessionID.uuidString, "error": errorClass(error),
@@ -497,7 +586,7 @@ public actor SessionCoordinator {
         // WhisperKit reloads during live capture.
         let textReady = await intelligence.readiness() == .ready
         let hasQueuedIntelligence: Bool
-        if textReady {
+        if textReady, await allowsTextModel() {
             hasQueuedIntelligence = (try? await store.nextAnalysisJob(kind: .intelligence)) != nil
         } else {
             hasQueuedIntelligence = false
@@ -506,6 +595,7 @@ public actor SessionCoordinator {
             await prepareForTextModelLoad()
         }
         while hasQueuedIntelligence, summary.intelligenceJobs < maxJobsPerKind, !Task.isCancelled {
+            guard await allowsTextModel() else { break }
             if !isManual {
                 guard await canContinueAutomaticWork() else { break }
                 if summary.intelligenceJobs > 0 {
@@ -513,6 +603,7 @@ public actor SessionCoordinator {
                     if Task.isCancelled { break }
                 }
             }
+            guard await allowsTextModel() else { break }
             let job: AnalysisJob?
             do {
                 job = try await runner.runNextQueuedJob(kind: .intelligence)
@@ -520,21 +611,26 @@ public actor SessionCoordinator {
                 await emit(.error, "integration.drain_error", ["kind": "intelligence", "error": errorClass(error)])
                 break
             }
-            guard job != nil else { break }
+            guard let job else { break }
             textModelMayBeLoaded = true
             summary.intelligenceJobs += 1
             notifyAnalysisDidChange()
+            if job.state == .cancelled { break }
         }
 
         // Pass end (R1-4): release the text engine's residency whenever it
         // ran so a following transcription phase starts with no text model
-        // resident. If WhisperKit stayed loaded because no text work ran,
-        // schedule an idle unload timer so it frees memory once quiet.
+        // resident. If the app left foreground during the pass, unload
+        // WhisperKit immediately too; otherwise schedule an idle unload timer.
         if textModelMayBeLoaded {
             await intelligence.unloadEngine()
             textModelMayBeLoaded = false
         }
-        scheduleSpeechIdleUnloadIfNeeded()
+        if await allowsTextModel() {
+            scheduleSpeechIdleUnloadIfNeeded()
+        } else {
+            await unloadSpeechEngineIfLoaded()
+        }
 
         await emit(.info, "integration.drain_completed", [
             "transcription_jobs": "\(summary.transcriptionJobs)",
@@ -649,18 +745,41 @@ public actor SessionCoordinator {
         #endif
     }
 
-    private func acquireDrainSlot() async {
+    private func acquireDrainSlot() async -> Bool {
+        if Task.isCancelled { return false }
         if !drainInFlight {
             drainInFlight = true
-            return
+            return true
         }
-        await withCheckedContinuation { drainWaiters.append($0) }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if !drainInFlight {
+                    drainInFlight = true
+                    continuation.resume(returning: true)
+                    return
+                }
+                drainWaiters.append((waiterID, continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelDrainWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelDrainWaiter(id: UUID) {
+        guard let index = drainWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = drainWaiters.remove(at: index)
+        waiter.continuation.resume(returning: false)
     }
 
     private func releaseDrainSlot() {
         if !drainWaiters.isEmpty {
             let next = drainWaiters.removeFirst()
-            next.resume()
+            next.continuation.resume(returning: true)
         } else {
             drainInFlight = false
         }
@@ -802,32 +921,31 @@ public actor SessionCoordinator {
             return
         }
         drainScheduled = true
-        Task(priority: .utility) {
-            guard await self.canDrainNow() else {
-                self.finishDeferredDrain()
-                return
-            }
-            // Bounded passes self-continue while durable work remains
-            // (R1-7): a mid-pass enqueue (kick → drainAgain) or a pass that
-            // hit its per-kind cap must not strand queued jobs until the
-            // next lifecycle event. A zero-progress pass stops regardless —
-            // error paths leave jobs queued, and looping there would spin.
-            var again = true
-            while again {
-                drainAgain = false
-                let summary = await self.processAnalysisQueue()
-                let ran = summary.transcriptionJobs + summary.intelligenceJobs
-                let remaining = await self.queuedJobCount()
-                again = self.drainAgain || (ran > 0 && remaining > 0)
-            }
-            drainScheduled = false
+        activeAutomaticDrainTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await self.runAutomaticDrainLoop()
         }
     }
 
-    private func finishDeferredDrain() {
-        drainScheduled = false
-        drainAgain = false
-        onDeferredWork()
+    private func runAutomaticDrainLoop() async {
+        defer {
+            drainScheduled = false
+            activeAutomaticDrainTask = nil
+        }
+        var again = true
+        while again && !Task.isCancelled {
+            guard await self.canDrainNow() else {
+                drainAgain = false
+                onDeferredWork()
+                return
+            }
+            drainAgain = false
+            let summary = await self.processAnalysisQueue()
+            if Task.isCancelled { return }
+            let ran = summary.transcriptionJobs + summary.intelligenceJobs
+            let remaining = await self.queuedJobCount()
+            again = self.drainAgain || (ran > 0 && remaining > 0)
+        }
     }
 
     // MARK: - Deletion + lifecycle
@@ -941,12 +1059,40 @@ public actor SessionCoordinator {
     }
 }
 
-/// Late-bound drain trigger — the `onChunkStored` receive hook is built
-/// before the coordinator exists, so `makeDefault` binds the target after
-/// init. Firing is synchronous and cheap (spawns one coalesced drain Task).
-private final class DrainKickRelay: @unchecked Sendable {
-    var handler: (@Sendable () -> Void)?
-    func fire() { handler?() }
+/// Thread-safe late-bound drain trigger — the `onChunkStored` receive hook is
+/// built before the coordinator exists, so `makeDefault` binds the target
+/// after init. Firing is synchronous and cheap (spawns one coalesced drain Task).
+private final class DrainKickRelay: Sendable {
+    private let lock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+
+    func set(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { $0 = handler }
+    }
+
+    func fire() {
+        let handler = lock.withLock { $0 }
+        handler?()
+    }
+}
+
+/// Thread-safe mutable async boolean policy relay shared between
+/// `SessionCoordinator` and its speech/text adapters so `setDrainPolicy`
+/// updates propagate everywhere without races.
+private final class AsyncBoolPolicyRelay: Sendable {
+    private let lock: OSAllocatedUnfairLock<@Sendable () async -> Bool>
+
+    init(initial: @escaping @Sendable () async -> Bool) {
+        self.lock = OSAllocatedUnfairLock(initialState: initial)
+    }
+
+    func set(_ policy: @escaping @Sendable () async -> Bool) {
+        lock.withLock { $0 = policy }
+    }
+
+    func evaluate() async -> Bool {
+        let policy = lock.withLock { $0 }
+        return await policy()
+    }
 }
 
 /// Owns a `NotificationCenter` observer registration and unregisters it on

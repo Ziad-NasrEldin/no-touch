@@ -39,6 +39,7 @@ public actor MLXChatTextEngine: TextIntelligenceEngine {
     }
 
     public func load(installedAt directory: URL?) async throws {
+        try Task.checkCancellation()
         if container != nil { return }
         #if targetEnvironment(simulator)
         throw PhoneAIError.unsupportedInstallMethod(
@@ -60,9 +61,15 @@ public actor MLXChatTextEngine: TextIntelligenceEngine {
     }
 
     public func unload() async {
+        let wasLoaded = container != nil
         container = nil
         #if canImport(MLX) && !targetEnvironment(simulator)
-        MLX.Memory.clearCache()
+        // Never touch MLX's Metal allocator when no model was loaded:
+        // calling `clearCache()` on a memory warning in the background
+        // would initialize Metal in a backgrounded app and abort.
+        if wasLoaded {
+            MLX.Memory.clearCache()
+        }
         #endif
     }
 

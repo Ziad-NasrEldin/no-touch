@@ -43,9 +43,19 @@ final class RecorderModel: ObservableObject {
         self.transfer = WatchTransferService(diagnostics: diagnostics)
         self.capture = WatchCaptureService(outbox: transfer, diagnostics: diagnostics)
         diagnostics.emit(.lifecycle, name: "app-init")
+        #if canImport(WatchConnectivity)
+        let relay = sessionRelay
+        Task { [transfer] in
+            // Snapshots emitted before WCSession activation (e.g. the
+            // recovered state replayed at launch) are re-sent here.
+            await transfer.setLinkAvailableHandler { relay.flush() }
+            await transfer.activate()
+        }
+        #else
         Task { [transfer] in
             await transfer.activate()
         }
+        #endif
         Task { [capture] in
             await self.refreshStatic()
             for await update in capture.stateUpdates() {
@@ -64,6 +74,9 @@ final class RecorderModel: ObservableObject {
         case .active:
             Task { [capture] in await capture.appDidBecomeActive() }
             Task { [transfer] in await transfer.activate() }
+            #if canImport(WatchConnectivity)
+            sessionRelay.flush()
+            #endif
         case .inactive:
             Task { [capture] in await capture.appWillResignActive() }
         case .background:
@@ -88,7 +101,7 @@ final class RecorderModel: ObservableObject {
                 session = updated
                 await refreshCounts()
             } catch {
-                errorMessage = String(describing: error)
+                errorMessage = error.localizedDescription
                 diagnostics.emit(.lifecycle, name: "control-failed", severity: .error,
                                  payload: ["error": "\(error)"])
             }
@@ -118,20 +131,49 @@ final class RecorderModel: ObservableObject {
 /// phone's sessions mirror (`upsertSession`). Shares the `WCSession` that
 /// `WatchTransferService` activates; sends are dropped until activation and
 /// payloads are `["type": "session", "session": Data(JSON)]`.
-final class SessionSyncRelay {
-    private let encoder = JSONEncoder()
+final class SessionSyncRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private let deliveryQueue = DispatchQueue(label: "com.ziadahmed.WatchRecorder.sessionRelay", qos: .utility)
+    /// Latest snapshot, kept so one dropped before activation (or while the
+    /// phone was unreachable) is delivered once the link comes up.
+    private var latest: RecordingSession?
 
     func send(_ session: RecordingSession) {
-        guard WCSession.isSupported(),
-              WCSession.default.activationState == .activated,
-              let data = try? encoder.encode(session)
-        else { return }
-        let payload: [String: Any] = ["type": "session", "session": data]
-        try? WCSession.default.updateApplicationContext(payload)
-        // Reachable → also message the phone so it wakes and updates its
-        // Live Activity right away (applicationContext can lag).
-        if WCSession.default.isReachable {
-            WCSession.default.sendMessage(payload, replyHandler: nil, errorHandler: nil)
+        lock.lock()
+        latest = session
+        lock.unlock()
+        deliverAsync(session)
+    }
+
+    /// Re-sends the latest snapshot; called when the phone link comes up.
+    func flush() {
+        lock.lock()
+        let snapshot = latest
+        lock.unlock()
+        if let snapshot { deliverAsync(snapshot) }
+    }
+
+    /// Keep `WCSession` XPC off Watch's main thread so `wcd` stalls never
+    /// freeze UI or trigger watchOS watchdogs.
+    private func deliverAsync(_ session: RecordingSession) {
+        deliveryQueue.async {
+            var snapshot = session
+            // The watch shows the storage-specific failure. Keep the result of
+            // its disk-space check local while relaying the failed recording state.
+            if snapshot.failureReason == .lowStorage {
+                snapshot.failureReason = .unknown
+            }
+            guard WCSession.isSupported(),
+                  WCSession.default.activationState == .activated,
+                  let data = try? JSONEncoder().encode(snapshot)
+            else { return }
+            let payload: [String: Any] = ["type": "session", "session": data]
+            try? WCSession.default.updateApplicationContext(payload)
+            // Reachable → also message the phone so it wakes and updates its
+            // Live Activity right away (applicationContext can lag).
+            if WCSession.default.isReachable {
+                WCSession.default.sendMessage(payload, replyHandler: nil, errorHandler: nil)
+            }
         }
     }
 }

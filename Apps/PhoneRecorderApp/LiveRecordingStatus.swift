@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import ActivityKit
 import RecorderContracts
 import PhoneIntegration
@@ -18,29 +19,64 @@ final class LiveRecordingStatus: ObservableObject {
     @Published private(set) var source: RecordingActivityAttributes.ContentState.Source = .watch
     @Published private(set) var clipCount = 0
     @Published private(set) var lastHeardAt: Date?
+    /// Whether the session's reported state can still be believed, given how
+    /// long its source has been silent. See `MirrorLiveness`.
+    @Published private(set) var liveness: MirrorLiveness = .ended
 
     private weak var coordinator: SessionCoordinator?
     private weak var phoneCapture: PhoneCaptureService?
     private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
     private nonisolated(unsafe) var stalenessTask: Task<Void, Never>?
+    private nonisolated(unsafe) var livenessTask: Task<Void, Never>?
     private static let keepAliveStalenessTimeout: TimeInterval = 5 * 60
     /// ID of the Live Activity we own (activities are looked up by ID so
     /// the non-Sendable `Activity` never crosses isolation boundaries).
     private var activityID: String?
     private var activitySessionID: String?
+    private var isSyncingActivity = false
+    private var needsResyncActivity = false
 
-    var isLive: Bool {
-        guard let state = session?.state else { return false }
-        return state == .recording || state == .paused || state == .interrupted
+    /// Shown as live (banner + Live Activity). A Watch session that has
+    /// gone silent for `SessionLifetimePolicy.mirrorAbandonAfter`, or that
+    /// outlived the recording-day ceiling, is not live whatever it last said.
+    var isLive: Bool { liveness != .ended }
+
+    /// Reported live, but no word from the source for a while.
+    var isStale: Bool { liveness == .stale }
+
+    private func computeLiveness(now: Date = Date()) -> MirrorLiveness {
+        guard let session else { return .ended }
+        // iPhone-local capture runs in this process; its state is first-hand.
+        let evidence = source == .phone ? now : lastHeardAt
+        return MirrorLiveness.evaluate(
+            state: session.state,
+            startedAt: session.startedAt,
+            lastEvidenceAt: evidence,
+            now: now
+        )
+    }
+
+    private func refreshLiveness() {
+        let now = Date()
+        let next = computeLiveness(now: now)
+        if next != liveness { liveness = next }
+        livenessTask?.cancel()
+        livenessTask = nil
+        guard let session, source == .watch,
+              let delay = MirrorLiveness.secondsUntilNextTransition(
+                  state: session.state, startedAt: session.startedAt,
+                  lastEvidenceAt: lastHeardAt, now: now
+              ) else { return }
+        livenessTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay + 1))
+            guard !Task.isCancelled, let self else { return }
+            await self.syncActivity()
+        }
     }
 
     init(coordinator: SessionCoordinator?, phoneCapture: PhoneCaptureService? = nil) {
         self.coordinator = coordinator
         self.phoneCapture = phoneCapture
-        if let existing = Activity<RecordingActivityAttributes>.activities.first {
-            activityID = existing.id
-            activitySessionID = existing.attributes.sessionID
-        }
         let center = NotificationCenter.default
         observers.append(center.addObserver(
             forName: RecorderLiveNotifications.sessionDidChange, object: nil, queue: .main
@@ -56,11 +92,22 @@ final class LiveRecordingStatus: ObservableObject {
             let sessionID = note.userInfo?["sessionID"] as? UUID
             Task { @MainActor in await self?.chunkArrived(sessionID: sessionID) }
         })
-        Task { await reloadFromArchive() }
+        // Never query `Activity.activities` synchronously on Thread 0: on a
+        // locked-device WatchConnectivity wake (`wcd`), `liveactivitiesd` XPC
+        // can block synchronously for >30 s and trip FrontBoard's 0x8BADF00D
+        // watchdog kill. Discover existing activities off the main thread first.
+        Task { @MainActor [weak self] in
+            if let existing = await Self.discoverExistingActivity() {
+                self?.activityID = existing.id
+                self?.activitySessionID = existing.sessionID
+            }
+            await self?.reloadFromArchive()
+        }
     }
 
     deinit {
         stalenessTask?.cancel()
+        livenessTask?.cancel()
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -81,7 +128,29 @@ final class LiveRecordingStatus: ObservableObject {
         }
         guard !candidates.isEmpty else { return }
 
-        let liveCandidates = candidates.filter { Self.isSessionLive($0.state) }
+        // Evidence = the newest of: last confirmed capture, newest received
+        // clip, and (for the session we already track) the last live signal.
+        let now = Date()
+        var evidence: [UUID: Date] = [:]
+        for candidate in candidates where Self.isSessionLive(candidate.state) {
+            var heard = candidate.lastConfirmedCaptureAt ?? candidate.startedAt ?? .distantPast
+            if let newestClip = await coordinator.receivedChunks(sessionID: candidate.id)
+                .map(\.integrity.wallEndedAt).max() {
+                heard = max(heard, newestClip)
+            }
+            if candidate.id == session?.id, let existing = lastHeardAt {
+                heard = max(heard, existing)
+            }
+            evidence[candidate.id] = heard
+        }
+        let liveCandidates = candidates.filter { candidate in
+            guard Self.isSessionLive(candidate.state) else { return false }
+            if candidate.id == phoneSessionID { return true }
+            return MirrorLiveness.evaluate(
+                state: candidate.state, startedAt: candidate.startedAt,
+                lastEvidenceAt: evidence[candidate.id], now: now
+            ) != .ended
+        }
         let pool = liveCandidates.isEmpty ? candidates : liveCandidates
         guard let chosen = pool.max(by: {
             ($0.startedAt ?? .distantPast) < ($1.startedAt ?? .distantPast)
@@ -89,12 +158,8 @@ final class LiveRecordingStatus: ObservableObject {
 
         let resolvedSource: RecordingActivityAttributes.ContentState.Source =
             (chosen.id == phoneSessionID) ? .phone : .watch
-        let heardAt: Date
-        if let existing = lastHeardAt, session?.id == chosen.id {
-            heardAt = max(existing, chosen.lastConfirmedCaptureAt ?? chosen.startedAt ?? .distantPast)
-        } else {
-            heardAt = chosen.lastConfirmedCaptureAt ?? chosen.startedAt ?? .distantPast
-        }
+        let heardAt = evidence[chosen.id]
+            ?? chosen.lastConfirmedCaptureAt ?? chosen.startedAt ?? .distantPast
         await apply(chosen, source: resolvedSource, heardAt: heardAt)
     }
 
@@ -112,9 +177,10 @@ final class LiveRecordingStatus: ObservableObject {
             return
         }
         if session?.id != snapshot.id { clipCount = 0 }
+        let previousHeard = session?.id == snapshot.id ? lastHeardAt : nil
         session = snapshot
         source = incomingSource
-        lastHeardAt = heardAt
+        lastHeardAt = previousHeard.map { max($0, heardAt) } ?? heardAt
         if let coordinator {
             clipCount = await coordinator.receivedChunks(sessionID: snapshot.id).count
         }
@@ -122,15 +188,33 @@ final class LiveRecordingStatus: ObservableObject {
     }
 
     private func chunkArrived(sessionID: UUID?) async {
-        lastHeardAt = Date()
-        if let coordinator, let id = sessionID ?? session?.id {
-            if session?.id != id, let fresh = try? await coordinator.archiveStore().session(id: id) {
-                let phoneID = await phoneCapture?.currentSession()?.id
-                session = fresh
-                source = (id == phoneID) ? .phone : .watch
-            }
-            clipCount = await coordinator.receivedChunks(sessionID: id).count
+        guard let coordinator, let id = sessionID ?? session?.id else {
+            await syncActivity()
+            return
         }
+        let chunks = await coordinator.receivedChunks(sessionID: id)
+        // Evidence is when the clip was captured, not when it arrived: a
+        // backlog of old clips delivered after reconnecting proves nothing
+        // about whether that session is still recording.
+        let newestCapture = chunks.map(\.integrity.wallEndedAt).max()
+        if session?.id != id {
+            let now = Date()
+            guard let fresh = try? await coordinator.archiveStore().session(id: id) else { return }
+            let phoneID = await phoneCapture?.currentSession()?.id
+            let freshLiveness = MirrorLiveness.evaluate(
+                state: fresh.state, startedAt: fresh.startedAt,
+                lastEvidenceAt: id == phoneID ? now : (newestCapture ?? fresh.lastConfirmedCaptureAt),
+                now: now
+            )
+            // Never let a clip from a dead session displace the one we show.
+            if freshLiveness == .ended && isLive { return }
+            session = fresh
+            source = (id == phoneID) ? .phone : .watch
+            lastHeardAt = newestCapture ?? fresh.lastConfirmedCaptureAt
+        } else if let newestCapture {
+            lastHeardAt = max(lastHeardAt ?? newestCapture, newestCapture)
+        }
+        clipCount = chunks.count
         await syncActivity()
     }
 
@@ -143,10 +227,12 @@ final class LiveRecordingStatus: ObservableObject {
     private var contentState: RecordingActivityAttributes.ContentState? {
         guard let session else { return nil }
         let phase: RecordingActivityAttributes.ContentState.Phase
-        switch session.state {
-        case .recording: phase = .recording
-        case .paused: phase = .paused
-        case .interrupted: phase = .interrupted
+        switch (liveness, session.state) {
+        case (.ended, _): phase = .stopped
+        case (.stale, _): phase = .noSignal
+        case (_, .recording): phase = .recording
+        case (_, .paused): phase = .paused
+        case (_, .interrupted): phase = .interrupted
         default: phase = .stopped
         }
         return .init(
@@ -159,12 +245,28 @@ final class LiveRecordingStatus: ObservableObject {
     }
 
     private func syncActivity() async {
+        // Coalesce reentrant syncs across `await` suspension points so
+        // concurrent notifications never start duplicate Live Activities or
+        // interleave `BackgroundKeepAlive` start/stop calls.
+        if isSyncingActivity {
+            needsResyncActivity = true
+            return
+        }
+        isSyncingActivity = true
+        defer { isSyncingActivity = false }
+        repeat {
+            needsResyncActivity = false
+            await performSyncActivity()
+        } while needsResyncActivity
+    }
+
+    private func performSyncActivity() async {
+        refreshLiveness()
         // BackgroundKeepAlive uses a silent `.playback` audio engine to keep
         // the iPhone awake ONLY while the Apple Watch is actively `.recording`
-        // (never `.paused` or `.interrupted`), no iPhone local session is live,
-        // and we have heard from the Watch within the staleness window.
-        let phoneState = await phoneCapture?.currentSession()?.state
-        let phoneHasLiveSession = phoneState.map(Self.isSessionLive) ?? false
+        // (never `.paused` or `.interrupted`), no iPhone local session is live
+        // or activating, and we have heard from the Watch within the staleness window.
+        let phoneHasLiveSession = await phoneCapture?.isSessionActiveOrActivating() ?? false
         let remainingFreshness: TimeInterval
         if let heard = lastHeardAt {
             remainingFreshness = Self.keepAliveStalenessTimeout - Date().timeIntervalSince(heard)
@@ -172,6 +274,7 @@ final class LiveRecordingStatus: ObservableObject {
             remainingFreshness = -1
         }
         let shouldKeepAlive = session?.state == .recording
+            && liveness == .live
             && source == .watch
             && !phoneHasLiveSession
             && remainingFreshness > 0
@@ -197,13 +300,17 @@ final class LiveRecordingStatus: ObservableObject {
         if isLive {
             if let id = activityID {
                 await Self.update(id: id, content: content)
-            } else if ActivityAuthorizationInfo().areActivitiesEnabled {
-                // Throws while the app is in the background; retried on foreground.
-                if let started = try? Activity.request(
-                    attributes: RecordingActivityAttributes(sessionID: sessionKey),
+            } else if UIApplication.shared.applicationState == .active {
+                // iOS only permits starting a Live Activity in the foreground,
+                // AND `ActivityAuthorizationInfo` / `Activity.request` perform
+                // synchronous XPC to `liveactivitiesd` that hangs Thread 0 on
+                // locked background wakes (0x8BADF00D). Run off MainActor only
+                // while `.active`.
+                if let startedID = await Self.requestActivityOffMain(
+                    sessionKey: sessionKey,
                     content: content
                 ) {
-                    activityID = started.id
+                    activityID = startedID
                     activitySessionID = sessionKey
                 }
             }
@@ -223,11 +330,36 @@ final class LiveRecordingStatus: ObservableObject {
         }
     }
 
+    private nonisolated static func discoverExistingActivity() async -> (id: String, sessionID: String)? {
+        await Task.detached(priority: .utility) {
+            guard let existing = Activity<RecordingActivityAttributes>.activities.first else {
+                return nil
+            }
+            return (existing.id, existing.attributes.sessionID)
+        }.value
+    }
+
+    private nonisolated static func requestActivityOffMain(
+        sessionKey: String,
+        content: ActivityContent<RecordingActivityAttributes.ContentState>
+    ) async -> String? {
+        await Task.detached(priority: .utility) {
+            guard ActivityAuthorizationInfo().areActivitiesEnabled else { return nil }
+            let started = try? Activity.request(
+                attributes: RecordingActivityAttributes(sessionID: sessionKey),
+                content: content
+            )
+            return started?.id
+        }.value
+    }
+
     private nonisolated static func update(
         id: String, content: ActivityContent<RecordingActivityAttributes.ContentState>
     ) async {
-        guard let activity = Activity<RecordingActivityAttributes>.activities.first(where: { $0.id == id }) else { return }
-        await activity.update(content)
+        await Task.detached(priority: .utility) {
+            guard let activity = Activity<RecordingActivityAttributes>.activities.first(where: { $0.id == id }) else { return }
+            await activity.update(content)
+        }.value
     }
 
     private nonisolated static func end(
@@ -235,8 +367,10 @@ final class LiveRecordingStatus: ObservableObject {
         content: ActivityContent<RecordingActivityAttributes.ContentState>?,
         after date: Date?
     ) async {
-        guard let activity = Activity<RecordingActivityAttributes>.activities.first(where: { $0.id == id }) else { return }
-        await activity.end(content, dismissalPolicy: date.map { .after($0) } ?? .immediate)
+        await Task.detached(priority: .utility) {
+            guard let activity = Activity<RecordingActivityAttributes>.activities.first(where: { $0.id == id }) else { return }
+            await activity.end(content, dismissalPolicy: date.map { .after($0) } ?? .immediate)
+        }.value
     }
 }
 
@@ -252,21 +386,31 @@ struct LiveRecordingBanner: View {
                     Circle()
                         .fill(tint.opacity(0.25))
                         .frame(width: 34, height: 34)
-                    Image(systemName: symbol(session.state)).foregroundStyle(tint)
+                    Image(systemName: status.isStale
+                          ? "antenna.radiowaves.left.and.right.slash"
+                          : symbol(session.state)).foregroundStyle(tint)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(title(session.state)) on \(status.source.deviceName)")
+                    Text(status.isStale
+                         ? "No signal from \(status.source.deviceName)"
+                         : "\(title(session.state)) on \(status.source.deviceName)")
                         .font(.subheadline.weight(.semibold))
                     HStack(spacing: 4) {
                         Text("\(status.clipCount) min saved")
                         if let heard = status.lastHeardAt {
-                            Text("· updated \(heard, style: .relative) ago")
+                            Text(status.isStale
+                                 ? "· last heard \(heard, style: .relative) ago"
+                                 : "· updated \(heard, style: .relative) ago")
                         }
                     }
                     .font(.caption).foregroundStyle(.secondary)
+                    if status.isStale {
+                        Text("Open No Touch on your Watch to check it's still recording.")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
-                if session.state == .recording, let start = session.startedAt {
+                if session.state == .recording, !status.isStale, let start = session.startedAt {
                     Text(timerInterval: start...Date.distantFuture, countsDown: false)
                         .font(.headline.monospacedDigit())
                         .multilineTextAlignment(.trailing)
@@ -280,6 +424,7 @@ struct LiveRecordingBanner: View {
     }
 
     private var tint: Color {
+        if status.isStale { return .orange }
         switch status.session?.state {
         case .recording: return .red
         case .paused: return .orange

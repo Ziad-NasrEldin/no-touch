@@ -108,6 +108,9 @@ public actor WatchTransferService: WatchTransferServiceProtocol {
             "transport": String(describing: type(of: self.transport))
         ])
         self.transportTask = makeTransportPump(transport: self.transport)
+        // Bind WCSession.default.delegate synchronously during init so
+        // watchOS background wakes never miss incoming acks/discards.
+        self.transport.activateSynchronously()
     }
 
     /// Nonisolated so it may be invoked from the nonisolated initializer —
@@ -332,11 +335,19 @@ public actor WatchTransferService: WatchTransferServiceProtocol {
                              payload: ["chunkID": entries[index].chunk.id.uuidString])
         }
         // FIFO by capture order: oldest sequence first.
+        let alreadyInFlight = transport.outstandingChunkIDs()
         let due = entries
             .filter { $0.status == .queued || ($0.status == .failed && $0.attemptCount < Self.maxAttempts) }
             .sorted { $0.chunk.integrity.sequenceNumber < $1.chunk.integrity.sequenceNumber }
         for entry in due {
             guard let index = entries.firstIndex(where: { $0.chunk.id == entry.chunk.id }) else {
+                continue
+            }
+            // OS WatchConnectivity already has an active transfer for this
+            // chunk from before relaunch — adopt it instead of queuing a duplicate.
+            if alreadyInFlight.contains(entry.chunk.id) {
+                entries[index].status = .inFlight
+                changed = true
                 continue
             }
             let url = paths.url(for: entry.chunk)
@@ -427,15 +438,28 @@ public actor WatchTransferService: WatchTransferServiceProtocol {
 
     private var pumping = false
 
+    /// Invoked whenever the phone link becomes usable (activation completed
+    /// or peer became reachable) so other senders sharing the `WCSession`,
+    /// like the session-state relay, can re-send what they dropped.
+    private var linkAvailableHandler: (@Sendable () -> Void)?
+
+    public func setLinkAvailableHandler(_ handler: (@Sendable () -> Void)?) {
+        linkAvailableHandler = handler
+    }
+
     private func handleTransportEvent(_ event: TransportEvent) async {
         switch event {
         case .activated:
             diagnostics.emit(.transfer, name: "transport-activated")
+            linkAvailableHandler?()
             await pump()
         case .peerReachable(let reachable):
             diagnostics.emit(.transfer, name: "peer-reachability",
                              payload: ["reachable": "\(reachable)"])
-            if reachable { await pump() }
+            if reachable {
+                linkAvailableHandler?()
+                await pump()
+            }
         case .fileFinished(let chunkID, let error):
             await fileFinished(chunkID: chunkID, error: error)
         case .acknowledgment(let ack):

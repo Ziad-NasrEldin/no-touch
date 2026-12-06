@@ -19,3 +19,20 @@ public enum PhoneAIError: Error, Sendable, Equatable {
     /// Downloaded bytes did not match the declared expectations.
     case verificationFailed(String)
 }
+
+extension PhoneAIError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .invalidModelDescriptor, .unsupportedInstallMethod:
+            return "This model can't be installed by this version of the app. Update No Touch and try again."
+        case .audioDecodingFailed:
+            return "An audio clip couldn't be read. It may be empty or incomplete."
+        case .inputExceedsBound:
+            return "This clip is too long to process."
+        case .ungroundedOutput:
+            return "The text model's result didn't match the transcript and was discarded."
+        case .verificationFailed:
+            return "The downloaded model didn't pass its integrity check. Try installing again."
+        }
+    }
+}

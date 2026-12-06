@@ -2,6 +2,7 @@ import Foundation
 
 #if os(iOS) && canImport(BackgroundTasks)
 import BackgroundTasks
+import os
 
 /// iOS background drain of the durable analysis queue via `BGProcessingTask`.
 ///
@@ -70,33 +71,47 @@ public final class BackgroundAnalysisScheduler: @unchecked Sendable {
     private func handle(_ task: BGProcessingTask) {
         // `setTaskCompleted` is documented callable from any thread; BGTask
         // is not Sendable so box it for the `sending` Task closure.
+        // An atomic once-guard ensures `expirationHandler` can immediately
+        // satisfy iOS's short expiration deadline without waiting for an
+        // in-flight CoreML/WhisperKit call (5–30 s) to unwind, preventing
+        // RunningBoard watchdog kills while never calling `setTaskCompleted`
+        // twice.
         let boxed = UncheckedSendableBox(task)
-        let drain = Task(priority: .background) { [weak self, boxed] in
-            let task = boxed.value
+        let completionLock = OSAllocatedUnfairLock(initialState: false)
+        let completeOnce: @Sendable (Bool) -> Void = { success in
+            let shouldComplete = completionLock.withLock { alreadyCompleted -> Bool in
+                if alreadyCompleted { return false }
+                alreadyCompleted = true
+                return true
+            }
+            if shouldComplete {
+                boxed.value.setTaskCompleted(success: success)
+            }
+        }
+
+        let drain = Task(priority: .background) { [weak self] in
             guard let self else {
-                task.setTaskCompleted(success: false)
+                completeOnce(false)
                 return
             }
-            var ran = 0
-            repeat {
-                let summary = await coordinator.processAnalysisQueue(maxJobsPerKind: 24)
-                ran = summary.transcriptionJobs + summary.intelligenceJobs
-            } while ran > 0 && !Task.isCancelled
-
+            // Keep each background pass small and bounded so memory and CPU
+            // stay well inside iOS's background task budget; `processAnalysisQueue`
+            // unloads WhisperKit immediately when backgrounded.
+            let summary = await coordinator.processAnalysisQueue(maxJobsPerKind: 4)
+            let ran = summary.transcriptionJobs + summary.intelligenceJobs
             let remaining = await coordinator.queuedJobCount()
-            task.setTaskCompleted(success: !Task.isCancelled)
-            if remaining > 0 {
+            completeOnce(!Task.isCancelled)
+            if remaining > 0 || (Task.isCancelled && ran > 0) {
                 // Work remains — ask the OS for another window.
                 self.schedule(earliestBeginDate: Date().addingTimeInterval(15 * 60))
             }
         }
-        task.expirationHandler = {
-            // Task cancellation alone covers expiration: it propagates into
-            // the runner's `Task.checkCancellation` checkpoints and lands
-            // the in-flight job `.cancelled`. `coordinator.cancelProcessing()`
-            // is intentionally absent — its process-lifetime flag would
-            // disable all future drains until relaunch (R1-1).
+        task.expirationHandler = { [weak self] in
+            // Cancel the drain cooperatively AND report completion immediately
+            // so RunningBoard never kills the process waiting for WhisperKit.
             drain.cancel()
+            completeOnce(false)
+            self?.schedule(earliestBeginDate: Date().addingTimeInterval(15 * 60))
         }
     }
 }

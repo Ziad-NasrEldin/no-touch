@@ -7,33 +7,17 @@ import PhoneIntegration
 import PhoneStorage
 
 /// Synchronously late-bound policy relay so `SessionCoordinator.makeDefault`
-/// receives its `canDrainNow`, `onDeferredWork`, and `allowsTextModel` closures
-/// before any async work or `WCSession` delivery can trigger a drain.
+/// receives its `onDeferredWork` closure before any async work or `WCSession`
+/// delivery can trigger a drain.
 private final class DrainPolicyRelay: Sendable {
-    private struct State: @unchecked Sendable {
-        var isPhoneRecording: (@Sendable () async -> Bool)?
-        var onDeferredWork: (@Sendable () -> Void)?
-    }
+    private let lock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
 
-    private let lock = OSAllocatedUnfairLock(initialState: State())
-
-    func bind(
-        isPhoneRecording: @escaping @Sendable () async -> Bool,
-        onDeferredWork: @escaping @Sendable () -> Void
-    ) {
-        lock.withLock { state in
-            state.isPhoneRecording = isPhoneRecording
-            state.onDeferredWork = onDeferredWork
-        }
-    }
-
-    func isPhoneRecording() async -> Bool {
-        let handler = lock.withLock { $0.isPhoneRecording }
-        return await handler?() ?? false
+    func bind(onDeferredWork: @escaping @Sendable () -> Void) {
+        lock.withLock { $0 = onDeferredWork }
     }
 
     func deferWork() {
-        let handler = lock.withLock { $0.onDeferredWork }
+        let handler = lock.withLock { $0 }
         handler?()
     }
 }
@@ -43,6 +27,12 @@ private final class DrainPolicyRelay: Sendable {
 /// counts read from the archive through `ExtendedArchiveStoreProtocol`.
 @MainActor
 final class PhoneRecorderModel: ObservableObject {
+    /// Eagerly initialized from `PhoneRecorderAppDelegate.didFinishLaunchingWithOptions`
+    /// so `BGTaskScheduler.shared.register` and `WCSession.default.delegate`
+    /// are ALWAYS registered before launch completes — including on headless
+    /// background wakes.
+    static let shared = PhoneRecorderModel()
+
     let coordinator: SessionCoordinator?
     let phoneCapture: PhoneCaptureService?
     #if os(iOS)
@@ -72,7 +62,8 @@ final class PhoneRecorderModel: ObservableObject {
     @Published var isProcessing = false
     @Published var statusMessage: String?
     @Published var lastError: String?
-    @Published var recentJobError: String?
+    @Published var recentJobError: FriendlyError?
+    @Published var isRetryingFailedJobs = false
     @Published var lastDrain = ""
 
     // MARK: - Phone-local capture state
@@ -87,6 +78,8 @@ final class PhoneRecorderModel: ObservableObject {
     let live: LiveRecordingStatus
     private nonisolated(unsafe) var notificationObservers: [NSObjectProtocol] = []
     private nonisolated(unsafe) var phoneCaptureObserverTask: Task<Void, Never>?
+    private nonisolated(unsafe) var refreshTask: Task<Void, Never>?
+    private var isForegroundActive = false
 
     var isPhoneRecording: Bool {
         phoneSession?.state == .recording
@@ -96,30 +89,31 @@ final class PhoneRecorderModel: ObservableObject {
         speechReadiness == .ready && textReadiness == .ready
     }
 
-    init() {
+    private init() {
+        isForegroundActive = UIApplication.shared.applicationState == .active
         let policyRelay = DrainPolicyRelay()
-        // Configure drain & Metal policy synchronously at coordinator creation
-        // so background launches can never race past `allowsTextModel == false`.
+        // Never run WhisperKit/MLX drains opportunistically in the background
+        // (even during live recording): holding ~1+ GB of CoreML/Metal memory
+        // while backgrounded triggers iOS Jetsam OOM kills, and Metal GPU calls
+        // outside `.active` abort with SIGABRT. Chunks archive durably and
+        // drain automatically when foregrounded or via bounded BGProcessingTask.
         let createdCoordinator = try? SessionCoordinator.makeDefault(
             canDrainNow: {
-                let foregroundOrKeepAlive = await MainActor.run {
-                    UIApplication.shared.applicationState != .background
-                        || BackgroundKeepAlive.isRunning
-                }
-                if foregroundOrKeepAlive { return true }
-                return await policyRelay.isPhoneRecording()
+                await MainActor.run { UIApplication.shared.applicationState == .active }
             },
             onDeferredWork: {
                 policyRelay.deferWork()
             },
-            // Text model needs the GPU → foreground only.
+            // Text model (MLX) and SpeakerKit touch the GPU → strictly `.active`
+            // (never `.inactive` during screen-lock transition or `.background`).
             allowsTextModel: {
-                await MainActor.run { UIApplication.shared.applicationState != .background }
+                await MainActor.run { UIApplication.shared.applicationState == .active }
             }
         )
 
         if let coordinator = createdCoordinator {
             self.coordinator = coordinator
+            coordinator.activateTransportSynchronously()
             let phoneCapture = PhoneCaptureService(
                 coordinator: coordinator,
                 beforeActivateAudioSession: {
@@ -135,21 +129,11 @@ final class PhoneRecorderModel: ObservableObject {
             scheduler.register()
             bgScheduler = scheduler
             #endif
-            engineLabel = "speech=\(coordinator.speechEngineIdentifier) text=\(coordinator.textEngineIdentifier)"
+            engineLabel = "Speech: \(Self.engineDisplayName(coordinator.speechEngineIdentifier)) · Text: \(Self.engineDisplayName(coordinator.textEngineIdentifier))"
             #if os(iOS)
-            policyRelay.bind(
-                isPhoneRecording: { [weak self] in
-                    await MainActor.run { self?.isPhoneRecording ?? false }
-                },
-                onDeferredWork: { scheduler.schedule() }
-            )
+            policyRelay.bind(onDeferredWork: { scheduler.schedule() })
             #else
-            policyRelay.bind(
-                isPhoneRecording: { [weak self] in
-                    await MainActor.run { self?.isPhoneRecording ?? false }
-                },
-                onDeferredWork: {}
-            )
+            policyRelay.bind(onDeferredWork: {})
             #endif
         } else {
             coordinator = nil
@@ -158,21 +142,25 @@ final class PhoneRecorderModel: ObservableObject {
             #if os(iOS)
             bgScheduler = nil
             #endif
-            lastError = "Coordinator bootstrap failed (models root unavailable)."
+            lastError = "No Touch couldn't open its storage. Restart the app. If this keeps happening, make sure your iPhone has free space."
         }
 
         let center = NotificationCenter.default
         notificationObservers.append(center.addObserver(
             forName: RecorderLiveNotifications.analysisDidChange, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in await self?.refresh() }
+            Task { @MainActor in
+                guard let self, self.isForegroundActive else { return }
+                self.scheduleRefresh()
+            }
         })
         notificationObservers.append(center.addObserver(
             forName: RecorderLiveNotifications.chunkDidArrive, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                await self?.refreshPhoneCaptureCounts()
-                await self?.refresh()
+                guard let self, self.isForegroundActive else { return }
+                await self.refreshPhoneCaptureCounts()
+                self.scheduleRefresh()
             }
         })
 
@@ -183,7 +171,9 @@ final class PhoneRecorderModel: ObservableObject {
                     guard let self else { break }
                     self.phoneSession = update
                     self.microphonePermission = PhoneCaptureService.microphonePermission()
-                    await self.refreshPhoneCaptureCounts()
+                    if self.isForegroundActive {
+                        await self.refreshPhoneCaptureCounts()
+                    }
                 }
             }
         }
@@ -193,14 +183,28 @@ final class PhoneRecorderModel: ObservableObject {
             await self?.coordinator?.activate()
             await self?.phoneCapture?.activate()
             await self?.refreshPhoneCaptureState()
-            await self?.refresh()
+            if self?.isForegroundActive == true {
+                await self?.refresh()
+            }
         }
     }
 
     deinit {
+        refreshTask?.cancel()
         phoneCaptureObserverTask?.cancel()
         for observer in notificationObservers {
             NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func scheduleRefresh(debounceMilliseconds: UInt64 = 200) {
+        refreshTask?.cancel()
+        refreshTask = Task { @MainActor [weak self] in
+            if debounceMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMilliseconds))
+            }
+            guard !Task.isCancelled, let self, self.isForegroundActive else { return }
+            await self.refresh()
         }
     }
 
@@ -252,7 +256,7 @@ final class PhoneRecorderModel: ObservableObject {
         let failed = (try? await store.analysisJobs(state: .failed)) ?? []
         queuedJobs = queued.count
         failedJobs = failed.count
-        recentJobError = failed.sorted { $0.updatedAt > $1.updatedAt }.first?.lastError
+        recentJobError = failed.sorted { $0.updatedAt > $1.updatedAt }.first?.lastError.map(FriendlyError.from(raw:))
 
         let sessions = (try? await store.sessions()) ?? []
         var allSessionIDs = Set(sessions.map(\.id))
@@ -274,7 +278,7 @@ final class PhoneRecorderModel: ObservableObject {
     func installModels() {
         guard !isInstalling else { return }
         guard let coordinator else {
-            lastError = "Pipeline coordinator is unavailable."
+            lastError = Self.storageUnavailableMessage
             return
         }
         lastError = nil
@@ -287,7 +291,7 @@ final class PhoneRecorderModel: ObservableObject {
 
         isInstalling = true
         installStage = "Preparing model download…"
-        statusMessage = "Starting model installation…"
+        statusMessage = "Starting model download…"
 
         Task { [weak self] in
             guard let self else { return }
@@ -309,15 +313,15 @@ final class PhoneRecorderModel: ObservableObject {
                 let retriedIntelligence = await coordinator.requeueFailedJobs(kind: .intelligence, triggerDrain: false)
                 await self.refresh()
                 if retriedTranscription + retriedIntelligence > 0 || self.queuedJobs > 0 {
-                    self.statusMessage = "Models installed. Processing queued recordings…"
+                    self.statusMessage = "Models installed. Processing your recordings…"
                     coordinator.kickProcessing()
                 } else {
                     self.statusMessage = "Both models installed and verified."
                 }
             } catch is CancellationError {
-                self.statusMessage = "Model installation cancelled. Partial files kept to resume."
+                self.statusMessage = "Download cancelled. Tap Install models to resume where it left off."
             } catch {
-                self.lastError = "Install failed: \(error.localizedDescription)"
+                self.lastError = "Model download failed. \(error.localizedDescription)"
                 self.statusMessage = nil
             }
             await self.refresh()
@@ -333,14 +337,14 @@ final class PhoneRecorderModel: ObservableObject {
     func processNow() {
         guard !isProcessing else { return }
         guard let coordinator else {
-            lastError = "Pipeline coordinator is unavailable."
+            lastError = Self.storageUnavailableMessage
             return
         }
 
         isProcessing = true
         lastError = nil
         recentJobError = nil
-        statusMessage = "Checking recordings and queue…"
+        statusMessage = "Checking for new recordings…"
 
         Task { [weak self] in
             guard let self else { return }
@@ -354,9 +358,9 @@ final class PhoneRecorderModel: ObservableObject {
 
             if speech != .ready {
                 if self.chunkCount == 0 && self.queuedJobs == 0 && self.failedJobs == 0 {
-                    self.statusMessage = "No recordings in archive yet. Install models on Wi-Fi when ready."
+                    self.statusMessage = "No recordings yet. Install the models over Wi-Fi when you're ready."
                 } else {
-                    self.statusMessage = "Speech model is \(Self.readinessLabel(speech)). Tap Install models first."
+                    self.statusMessage = "The speech model isn't ready yet (\(Self.readinessLabel(speech).lowercased())). Tap Install models first."
                 }
                 self.lastDrain = self.statusMessage ?? ""
                 return
@@ -377,24 +381,24 @@ final class PhoneRecorderModel: ObservableObject {
                     parts.append("\(summary.regroupedSessions) session\(summary.regroupedSessions == 1 ? "" : "s") grouped")
                 }
                 if summary.intelligenceJobs > 0 {
-                    parts.append("\(summary.intelligenceJobs) summary\(summary.intelligenceJobs == 1 ? "" : " jobs") updated")
+                    parts.append("\(summary.intelligenceJobs) \(summary.intelligenceJobs == 1 ? "summary" : "summaries") updated")
                 }
                 var combined = "Done: " + parts.joined(separator: ", ") + "."
                 if text != .ready {
-                    combined += " Install the text model for titles & summaries."
+                    combined += " Install the text model to get titles and summaries."
                 }
                 if self.failedJobs > 0 {
-                    combined += " \(self.failedJobs) job\(self.failedJobs == 1 ? "" : "s") failed."
+                    combined += " \(self.failedJobs) \(self.failedJobs == 1 ? "item" : "items") couldn't be processed."
                 }
                 message = combined
             } else if self.failedJobs > 0 {
-                message = "0 processed — \(self.failedJobs) job\(self.failedJobs == 1 ? "" : "s") failed. See error below."
+                message = "Nothing new was processed. \(self.failedJobs) \(self.failedJobs == 1 ? "item" : "items") couldn't be processed. See Problems below."
             } else if self.chunkCount == 0 {
-                message = "No recordings in archive to process yet."
+                message = "No recordings to process yet."
             } else if text != .ready {
-                message = "All clips are transcribed. Install the text model for titles & summaries."
+                message = "All clips are transcribed. Install the text model to get titles and summaries."
             } else {
-                message = "Everything is up to date — no pending clips to process."
+                message = "Everything is up to date."
             }
 
             self.statusMessage = message
@@ -446,7 +450,7 @@ final class PhoneRecorderModel: ObservableObject {
     ) {
         guard !phoneCaptureBusy else { return }
         guard let phoneCapture else {
-            phoneCaptureError = "Phone recording service is unavailable."
+            phoneCaptureError = "Recording isn't available right now. Restart the app and try again."
             return
         }
         phoneCaptureBusy = true
@@ -472,23 +476,26 @@ final class PhoneRecorderModel: ObservableObject {
     private static func captureErrorMessage(for error: Error) -> String {
         switch error as? RecorderError {
         case .microphoneDenied:
-            return "Microphone access is denied. Enable Microphone permission in iPhone Settings to record."
+            return "Microphone access is off. Turn it on in Settings > Privacy & Security > Microphone."
         case .lowStorage:
-            return "Not enough free storage on this iPhone to record audio."
+            return "There isn't enough free storage on this iPhone to record. Free up some space and try again."
         case .notImplemented:
-            return "Audio capture is not supported on this platform."
+            return "Recording isn't supported on this device."
         case .storageFailure:
-            return "Could not initialize audio recording on disk."
+            return "Recording couldn't start because audio couldn't be saved. Try again."
         case .invalidState(let state):
-            return "Cannot perform that action while session is \(state.rawValue)."
-        default:
-            return error.localizedDescription
+            return "That isn't available while recording is \(state.displayName.lowercased())."
+        case .some(let recorderError):
+            return recorderError.localizedDescription
+        case .none:
+            return "Something went wrong with recording. Try again."
         }
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .active:
+            isForegroundActive = true
             Task { [weak self] in
                 await self?.coordinator?.activate()
                 await self?.phoneCapture?.appDidBecomeActive()
@@ -497,11 +504,19 @@ final class PhoneRecorderModel: ObservableObject {
                 await self?.refresh()
             }
         case .inactive:
+            isForegroundActive = false
+            refreshTask?.cancel()
+            // Pause GPU/model drains on `.inactive` (screen lock / app switcher)
+            // BEFORE iOS transitions the process to `.background`.
             Task { [weak self] in
+                await self?.coordinator?.pauseForBackground()
                 await self?.phoneCapture?.appWillResignActive()
             }
         case .background:
+            isForegroundActive = false
+            refreshTask?.cancel()
             Task { [weak self] in
+                await self?.coordinator?.pauseForBackground()
                 await self?.phoneCapture?.appDidEnterBackground()
             }
             #if os(iOS)
@@ -510,6 +525,38 @@ final class PhoneRecorderModel: ObservableObject {
             coordinator?.flushDeletionIntents()
         default:
             break
+        }
+    }
+
+    static let storageUnavailableMessage = "No Touch couldn't open its storage. Restart the app and try again."
+
+    /// Human name for an engine identifier such as `whisperkit` or `mlx-lm`.
+    static func engineDisplayName(_ identifier: String) -> String {
+        let id = identifier.lowercased()
+        if id.contains("whisper") { return "WhisperKit (on-device)" }
+        if id.contains("mlx") { return "MLX (on-device)" }
+        if id.hasPrefix("vad") || id.hasPrefix("heuristic") { return "Basic (built-in)" }
+        return identifier
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .capitalized
+    }
+
+    /// Re-queues every failed job and starts processing again.
+    func retryFailedJobs() {
+        guard let coordinator, !isRetryingFailedJobs else { return }
+        isRetryingFailedJobs = true
+        lastError = nil
+        Task { [weak self] in
+            let speech = await coordinator.requeueFailedJobs(kind: .transcription, triggerDrain: false)
+            let text = await coordinator.requeueFailedJobs(kind: .intelligence, triggerDrain: false)
+            let retried = speech + text
+            await self?.refresh()
+            if retried > 0 {
+                coordinator.kickProcessing()
+                self?.statusMessage = "Retrying \(retried) \(retried == 1 ? "item" : "items")…"
+            }
+            self?.isRetryingFailedJobs = false
         }
     }
 
@@ -524,9 +571,23 @@ final class PhoneRecorderModel: ObservableObject {
     }
 }
 
+final class PhoneRecorderAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // Synchronously initialize the shared runtime before launch finishes so
+        // `BGTaskScheduler.shared.register` and `WCSession.default.delegate`
+        // never assert or miss callbacks on headless background wakes.
+        _ = PhoneRecorderModel.shared
+        return true
+    }
+}
+
 @main
 struct PhoneRecorderApp: App {
-    @StateObject private var model = PhoneRecorderModel()
+    @UIApplicationDelegateAdaptor(PhoneRecorderAppDelegate.self) private var appDelegate
+    @ObservedObject private var model = PhoneRecorderModel.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {

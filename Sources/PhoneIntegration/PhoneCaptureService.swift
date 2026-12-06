@@ -1,5 +1,6 @@
 import AudioCapture
 import Foundation
+import os
 import RecorderContracts
 
 /// Re-exported permission state so iPhone app code can inspect microphone
@@ -63,7 +64,7 @@ public actor PhoneCaptureService: AudioCaptureServiceProtocol {
     }
 
     private nonisolated func bindHandoff(_ relay: ChunkHandoffRelay) {
-        relay.handler = { [weak self] metadata, fileURL in
+        relay.set { [weak self] metadata, fileURL in
             await self?.ingestChunk(metadata: metadata, fileURL: fileURL)
         }
     }
@@ -122,6 +123,10 @@ public actor PhoneCaptureService: AudioCaptureServiceProtocol {
 
     public func currentSession() async -> RecordingSession? {
         await core.currentSession()
+    }
+
+    public func isSessionActiveOrActivating() async -> Bool {
+        await core.isSessionActiveOrActivating
     }
 
     public func finalizedChunks(sessionID: UUID) async -> [AudioChunkMetadata] {
@@ -203,11 +208,17 @@ public actor PhoneCaptureService: AudioCaptureServiceProtocol {
     }
 }
 
-/// Late-bound chunk-finalization relay so `ChunkedCaptureService` can be
-/// constructed before `PhoneCaptureService`'s actor-isolated handler binds.
-private final class ChunkHandoffRelay: @unchecked Sendable {
-    var handler: (@Sendable (AudioChunkMetadata, URL) async -> Void)?
+/// Thread-safe late-bound chunk-finalization relay so `ChunkedCaptureService`
+/// can be constructed before `PhoneCaptureService`'s actor-isolated handler binds.
+private final class ChunkHandoffRelay: Sendable {
+    private let lock = OSAllocatedUnfairLock<(@Sendable (AudioChunkMetadata, URL) async -> Void)?>(initialState: nil)
+
+    func set(_ handler: @escaping @Sendable (AudioChunkMetadata, URL) async -> Void) {
+        lock.withLock { $0 = handler }
+    }
+
     func call(_ metadata: AudioChunkMetadata, _ url: URL) async {
+        let handler = lock.withLock { $0 }
         await handler?(metadata, url)
     }
 }

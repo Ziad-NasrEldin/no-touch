@@ -1,3 +1,4 @@
+#if DEBUG
 import AVFoundation
 import os
 
@@ -8,8 +9,7 @@ import os
 /// How: an `AVAudioEngine` plays silence through a `.playback` session that
 /// mixes with other audio (music, calls and other apps are unaffected), which
 /// together with the `audio` background mode stops iOS suspending the app.
-/// This is fine for personal/TestFlight use; App Review would reject it for
-/// an App Store release.
+/// Use only in local debug builds. Release builds use background tasks.
 @MainActor
 final class BackgroundKeepAlive {
     static let shared = BackgroundKeepAlive()
@@ -18,6 +18,7 @@ final class BackgroundKeepAlive {
     private var player = AVAudioPlayerNode()
     private var buffer: AVAudioPCMBuffer?
     private var observers: [NSObjectProtocol] = []
+    private var graphNeedsRebuild = false
     private(set) var isActive = false
 
     private nonisolated static let runningLock = OSAllocatedUnfairLock(initialState: false)
@@ -42,6 +43,11 @@ final class BackgroundKeepAlive {
             forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.handleMediaServicesReset() }
+        })
+        observers.append(center.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleEngineConfigurationChange() }
         })
     }
 
@@ -70,7 +76,10 @@ final class BackgroundKeepAlive {
     }
 
     private func configureAudioGraph() {
-        let format = AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1)!
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1) else {
+            buffer = nil
+            return
+        }
         engine = AVAudioEngine()
         player = AVAudioPlayerNode()
         engine.attach(player)
@@ -81,6 +90,7 @@ final class BackgroundKeepAlive {
             silence.frameLength = frames // zero-filled
             buffer = silence
         }
+        graphNeedsRebuild = false
     }
 
     private func handleMediaServicesReset() {
@@ -90,19 +100,56 @@ final class BackgroundKeepAlive {
         restartIfNeeded()
     }
 
+    /// Audio route changes (AirPods, Bluetooth, car audio) invalidate
+    /// `AVAudioEngine`'s internal graph. Rebuilding before restarting avoids
+    /// uncatchable Objective-C `NSException`s from `engine.start()` / `player.play()`.
+    private func handleEngineConfigurationChange() {
+        player.stop()
+        engine.stop()
+        graphNeedsRebuild = true
+        if isActive {
+            configureAudioGraph()
+            restartIfNeeded()
+        }
+    }
+
     private func restartIfNeeded() {
-        guard isActive, let buffer else { return }
+        guard isActive else { return }
+        if graphNeedsRebuild || buffer == nil {
+            configureAudioGraph()
+        }
+        guard let buffer else { return }
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
-            if !engine.isRunning { try engine.start() }
+            if !engine.isRunning {
+                engine.prepare()
+                try engine.start()
+            }
+            guard engine.isRunning else { return }
             if !player.isPlaying {
                 player.scheduleBuffer(buffer, at: nil, options: .loops)
                 player.play()
             }
         } catch {
+            graphNeedsRebuild = true
             // Retried on the next interruption-ended / state change.
         }
     }
 }
+#else
+/// Release builds never start a silent audio session to extend runtime.
+@MainActor
+final class BackgroundKeepAlive {
+    static let shared = BackgroundKeepAlive()
+    nonisolated static var isRunning: Bool { false }
+    var isActive: Bool { false }
+
+    private init() {}
+
+    func start() {}
+    func stop(deactivateSession: Bool = true) {}
+    func resumeIfNeeded() {}
+}
+#endif

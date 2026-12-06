@@ -107,6 +107,7 @@ extension RecordingActivityAttributes.ContentState.Phase {
         case .paused: return "Paused"
         case .interrupted: return "Interrupted"
         case .stopped: return "Stopped"
+        case .noSignal: return "No signal"
         }
     }
 
@@ -116,6 +117,7 @@ extension RecordingActivityAttributes.ContentState.Phase {
         case .paused: return "pause.fill"
         case .interrupted: return "exclamationmark.triangle.fill"
         case .stopped: return "stop.fill"
+        case .noSignal: return "antenna.radiowaves.left.and.right.slash"
         }
     }
 
@@ -125,6 +127,7 @@ extension RecordingActivityAttributes.ContentState.Phase {
         case .paused: return .orange
         case .interrupted: return .yellow
         case .stopped: return .gray
+        case .noSignal: return .orange
         }
     }
 }

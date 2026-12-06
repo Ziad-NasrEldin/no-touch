@@ -11,11 +11,21 @@ protocol WatchChunkTransport: Sendable {
     var events: AsyncStream<TransportEvent> { get }
     /// Prepares the transport (e.g. activates `WCSession`). Throws when the
     /// platform has no transport — the outbox stays durable regardless.
+    func activateSynchronously()
     func activate() async throws
     /// Offers one chunk file for delivery. Implementations may accept work
     /// while the peer is unreachable (WatchConnectivity queues transfers) but
     /// must throw if the transport itself is not running.
     func send(fileAt url: URL, chunk: AudioChunkMetadata) async throws
+    /// Chunk IDs currently queued in the underlying OS transport (e.g.
+    /// `WCSession.outstandingFileTransfers`) so relaunches don't enqueue
+    /// duplicate transfers.
+    func outstandingChunkIDs() -> Set<UUID>
+}
+
+extension WatchChunkTransport {
+    func activateSynchronously() {}
+    func outstandingChunkIDs() -> Set<UUID> { [] }
 }
 
 enum TransportEvent: Sendable {

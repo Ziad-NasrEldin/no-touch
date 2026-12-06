@@ -84,6 +84,19 @@ public struct ArchiveFileLayout: Sendable, Equatable {
         }
     }
 
+    /// Applies the file protection class to the SQLite database file and its
+    /// WAL/SHM sidecars if they exist, preventing background lock failures.
+    public func applyDatabaseProtectionAttributes(fileManager: FileManager = .default) {
+        let candidates = [
+            databaseFile,
+            URL(fileURLWithPath: databaseFile.path + "-wal"),
+            URL(fileURLWithPath: databaseFile.path + "-shm"),
+        ]
+        for url in candidates where fileManager.fileExists(atPath: url.path) {
+            try? applyProtectionAttributes(to: url, fileManager: fileManager)
+        }
+    }
+
     /// Applies the file protection class recursively to an existing path.
     /// No-op off iOS/watchOS (the attribute is meaningful on those platforms).
     public func applyProtectionAttributes(to url: URL, fileManager: FileManager = .default) throws {

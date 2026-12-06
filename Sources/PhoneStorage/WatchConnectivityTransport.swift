@@ -277,15 +277,20 @@ extension WatchConnectivityReceiveTransport: WCSessionDelegate {
         Task {
             do {
                 try await archiveStore.upsertSession(snapshot)
+                // Broadcast what the store kept, not what arrived: a late,
+                // out-of-order snapshot is rejected by the store and must
+                // not reach the live banner either.
+                let stored = try await archiveStore.session(id: snapshot.id) ?? snapshot
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(
                         name: RecorderLiveNotifications.sessionDidChange, object: nil,
-                        userInfo: ["session": snapshot]
+                        userInfo: ["session": stored]
                     )
                 }
                 emitTransferDiag(name: "transfer.session_received", payload: [
                     "session_id": snapshot.id.uuidString,
                     "state": snapshot.state.rawValue,
+                    "stored_state": stored.state.rawValue,
                 ])
             } catch {
                 emitTransferDiag(

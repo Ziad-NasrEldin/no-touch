@@ -55,9 +55,11 @@ public final class CaptureDiagnostics: @unchecked Sendable {
     public var logFileURL: URL { fileURL }
 
     public func emit(_ event: DiagnosticsEvent) {
-        guard let data = try? encoder.encode(event) else { return }
         lock.lock()
         defer { lock.unlock() }
+        // Encode inside the lock: `JSONEncoder` with `.iso8601` is not
+        // thread-safe for concurrent encodes across capture/transfer/UI threads.
+        guard let data = try? encoder.encode(event) else { return }
         rollIfNeeded(appending: data.count + 1)
         guard let handle else { return }
         do {

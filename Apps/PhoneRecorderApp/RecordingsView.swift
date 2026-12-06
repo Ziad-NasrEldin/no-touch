@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AVFoundation
 import RecorderContracts
 import PhoneIntegration
@@ -111,18 +112,26 @@ final class RecordingsLibrary: ObservableObject {
         guard let coordinator, !Task.isCancelled else { return }
         isLoading = true
         defer { isLoading = false }
+        // Run SQLite reads + dictionary assembly off `@MainActor` so large
+        // archives never stall the UI or trip main-thread watchdogs.
+        let loaded = await Self.buildDays(from: coordinator)
+        guard !Task.isCancelled else { return }
+        days = loaded
+    }
+
+    private nonisolated static func buildDays(from coordinator: SessionCoordinator) async -> [DaySection] {
         let store = coordinator.archiveStore()
         let calendar = Calendar.current
 
         var sessionIDs = Set((try? await store.sessionIDsWithStoredChunks()) ?? [])
         for session in (try? await store.sessions()) ?? [] { sessionIDs.insert(session.id) }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else { return [] }
 
         var byDay: [Date: DaySection] = [:]
         for sessionID in sessionIDs {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return [] }
             let chunks = await coordinator.receivedChunks(sessionID: sessionID)
-            let chunkByID = Dictionary(uniqueKeysWithValues: chunks.map { ($0.id, $0) })
+            let chunkByID = Dictionary(chunks.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
             let segments = (try? await store.transcriptSegments(sessionID: sessionID)) ?? []
             let textByChunk = Dictionary(grouping: segments, by: \.chunkID)
                 .mapValues { $0.sorted { $0.startTime < $1.startTime }.map(\.text).joined(separator: " ") }
@@ -191,7 +200,7 @@ final class RecordingsLibrary: ObservableObject {
                 byDay[day, default: DaySection(id: day, recordings: [], conversations: [])].recordings.append(item)
             }
 
-            let segmentByID = Dictionary(uniqueKeysWithValues: segments.map { ($0.id, $0) })
+            let segmentByID = Dictionary(segments.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
             for group in groups {
                 let meta = metaByGroup[group.id]
                 let groupSegments = group.segmentIDs.compactMap { segmentByID[$0] }
@@ -225,8 +234,7 @@ final class RecordingsLibrary: ObservableObject {
             }
         }
 
-        guard !Task.isCancelled else { return }
-        days = byDay.values
+        return byDay.values
             .map { section in
                 var s = section
                 s.recordings.sort { $0.startedAt > $1.startedAt }
@@ -280,6 +288,11 @@ final class ChunkPlayer: ObservableObject {
     private var clipDurations: [TimeInterval] = []
     private var clipStartOffsets: [TimeInterval] = []
     private var itemIndexByID: [ObjectIdentifier: Int] = [:]
+    private var nextEnqueuedClipIndex: Int = 0
+    /// Keep only a small rolling window of `AVPlayerItem`s alive in
+    /// `AVQueuePlayer` so hours-long recordings (hundreds of 1-min clips)
+    /// never exhaust iOS's per-process file-descriptor limit (EMFILE).
+    private static let maxBufferedItems = 3
     private nonisolated(unsafe) var timeObserver: Any?
     private nonisolated(unsafe) var currentItemKVO: NSKeyValueObservation?
     private nonisolated(unsafe) var itemStatusKVO: NSKeyValueObservation?
@@ -291,17 +304,26 @@ final class ChunkPlayer: ObservableObject {
     var isPhoneRecordingProvider: (() -> Bool)?
 
     deinit {
-        if let player, let timeObserver {
-            player.removeTimeObserver(timeObserver)
-        }
         currentItemKVO?.invalidate()
         itemStatusKVO?.invalidate()
         timeControlKVO?.invalidate()
         for observer in notificationObservers {
             NotificationCenter.default.removeObserver(observer)
         }
-        player?.pause()
-        player?.removeAllItems()
+        nonisolated(unsafe) let p = player
+        nonisolated(unsafe) let obs = timeObserver
+        let cleanup: @Sendable () -> Void = {
+            if let p, let obs {
+                p.removeTimeObserver(obs)
+            }
+            p?.pause()
+            p?.removeAllItems()
+        }
+        if Thread.isMainThread {
+            cleanup()
+        } else {
+            DispatchQueue.main.async(execute: cleanup)
+        }
     }
 
     func togglePlayPause(for item: RecordingItem, coordinator: SessionCoordinator?) async {
@@ -362,11 +384,11 @@ final class ChunkPlayer: ObservableObject {
         clipCount = chunkIDs.count
 
         guard let coordinator else {
-            fail("Archive is unavailable.")
+            fail("Your recordings couldn't be opened. Restart the app and try again.")
             return
         }
         guard !chunkIDs.isEmpty else {
-            fail("No audio clips are linked to this item.")
+            fail("There is no audio for this item.")
             return
         }
 
@@ -384,7 +406,7 @@ final class ChunkPlayer: ObservableObject {
 
         guard generation == loadGeneration else { return }
         guard !urls.isEmpty else {
-            fail("Audio file is unavailable (expired, deleted, or empty).")
+            fail("The audio for this recording is no longer available. It may have been deleted or is empty.")
             return
         }
 
@@ -406,14 +428,14 @@ final class ChunkPlayer: ObservableObject {
         guard generation == loadGeneration else { return }
 
         if isPhoneRecordingProvider?() == true {
-            fail("Pause iPhone recording before playing back audio.")
+            fail("Pause recording on this iPhone to play audio.")
             return
         }
 
         do {
             try configureAudioSessionForPlayback()
         } catch {
-            fail("Could not start audio playback: \(error.localizedDescription)")
+            fail("Playback couldn't start. Try again.")
             return
         }
 
@@ -455,13 +477,13 @@ final class ChunkPlayer: ObservableObject {
         guard state == .paused, let player else { return }
         errorMessage = nil
         if isPhoneRecordingProvider?() == true {
-            errorMessage = "Pause iPhone recording before playing back audio."
+            errorMessage = "Pause recording on this iPhone to play audio."
             return
         }
         do {
             try configureAudioSessionForPlayback()
         } catch {
-            fail("Could not resume audio playback: \(error.localizedDescription)")
+            fail("Playback couldn't resume. Try again.")
             return
         }
         player.play()
@@ -589,6 +611,7 @@ final class ChunkPlayer: ObservableObject {
         }
         notificationObservers = []
         itemIndexByID = [:]
+        nextEnqueuedClipIndex = 0
         player?.pause()
         player?.removeAllItems()
         player = nil
@@ -601,14 +624,16 @@ final class ChunkPlayer: ObservableObject {
             return
         }
 
+        let initialEnd = min(startIndex + Self.maxBufferedItems, clipURLs.count)
         var items: [AVPlayerItem] = []
         var indexMap: [ObjectIdentifier: Int] = [:]
-        for idx in startIndex..<clipURLs.count {
+        for idx in startIndex..<initialEnd {
             let item = AVPlayerItem(url: clipURLs[idx])
             items.append(item)
             indexMap[ObjectIdentifier(item)] = idx
         }
         itemIndexByID = indexMap
+        nextEnqueuedClipIndex = initialEnd
 
         let queuePlayer = AVQueuePlayer(items: items)
         queuePlayer.automaticallyWaitsToMinimizeStalling = false
@@ -681,6 +706,17 @@ final class ChunkPlayer: ObservableObject {
         }
     }
 
+    private func refillQueueWindow() {
+        guard let player else { return }
+        while player.items().count < Self.maxBufferedItems, nextEnqueuedClipIndex < clipURLs.count {
+            let idx = nextEnqueuedClipIndex
+            let item = AVPlayerItem(url: clipURLs[idx])
+            itemIndexByID[ObjectIdentifier(item)] = idx
+            player.insert(item, after: nil)
+            nextEnqueuedClipIndex += 1
+        }
+    }
+
     private func syncCurrentItem() {
         itemStatusKVO?.invalidate()
         itemStatusKVO = nil
@@ -688,6 +724,7 @@ final class ChunkPlayer: ObservableObject {
         if let idx = itemIndexByID[ObjectIdentifier(item)] {
             currentClipIndex = idx
         }
+        refillQueueWindow()
         itemStatusKVO = item.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 self?.syncCurrentItemStatus()
@@ -724,21 +761,23 @@ final class ChunkPlayer: ObservableObject {
     }
 
     private func handleItemEnded(itemID: ObjectIdentifier?) {
-        guard let itemID, let idx = itemIndexByID[itemID] else { return }
+        guard let itemID, let idx = itemIndexByID.removeValue(forKey: itemID) else { return }
         if idx >= clipURLs.count - 1 {
             stop(clearError: false)
+        } else {
+            refillQueueWindow()
         }
     }
 
     private func handleItemFailed(itemID: ObjectIdentifier?, reason: String?) {
         guard let itemID, let idx = itemIndexByID[itemID] else { return }
-        let message = "Audio clip \(idx + 1) failed to play: \(reason ?? "unknown error")."
+        let message = "Part \(idx + 1) of this recording couldn't be played and was skipped."
         let nextIndex = idx + 1
         if nextIndex < clipURLs.count {
             errorMessage = message
             buildQueue(startingAt: nextIndex, localOffset: 0, autoPlay: state == .playing)
         } else {
-            fail(message)
+            fail("The last part of this recording couldn't be played.")
         }
     }
 }
@@ -748,6 +787,7 @@ final class ChunkPlayer: ObservableObject {
 struct RecordingsView: View {
     @ObservedObject var model: PhoneRecorderModel
     @ObservedObject var live: LiveRecordingStatus
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var library = RecordingsLibrary()
     @StateObject private var player = ChunkPlayer()
 
@@ -863,10 +903,19 @@ struct RecordingsView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: RecorderLiveNotifications.chunkDidArrive)) { _ in
-                library.scheduleLoad(from: model.coordinator)
+                if scenePhase == .active {
+                    library.scheduleLoad(from: model.coordinator)
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: RecorderLiveNotifications.analysisDidChange)) { _ in
-                library.scheduleLoad(from: model.coordinator)
+                if scenePhase == .active {
+                    library.scheduleLoad(from: model.coordinator)
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    library.scheduleLoad(from: model.coordinator, debounceMilliseconds: 0)
+                }
             }
             .onChange(of: model.isPhoneRecording) { _, recording in
                 if recording && player.state != .idle {
@@ -1103,6 +1152,9 @@ private struct PlaybackScrubberView: View {
 private struct AudioPlaybackSection: View {
     let itemID: UUID
     let title: String
+    /// AI title only (nil when untitled) — used to name the shared file.
+    let shareTitle: String?
+    let startedAt: Date?
     let chunkIDs: [UUID]
     let duration: TimeInterval
     @ObservedObject var model: PhoneRecorderModel
@@ -1154,6 +1206,13 @@ private struct AudioPlaybackSection: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+
+                ShareRecordingButton(
+                    title: shareTitle,
+                    startedAt: startedAt,
+                    chunkIDs: chunkIDs,
+                    model: model
+                )
 
                 if isThisItem {
                     Button {
@@ -1244,6 +1303,8 @@ private struct RecordingDetailView: View {
                 AudioPlaybackSection(
                     itemID: item.id,
                     title: item.displayTitle,
+                    shareTitle: item.title,
+                    startedAt: item.startedAt,
                     chunkIDs: item.chunkIDs,
                     duration: item.duration,
                     model: model,
@@ -1293,6 +1354,8 @@ private struct ConversationDetailView: View {
                     AudioPlaybackSection(
                         itemID: item.id,
                         title: item.displayTitle,
+                        shareTitle: item.title,
+                        startedAt: item.startedAt,
                         chunkIDs: item.chunkIDs,
                         duration: item.duration,
                         model: model,
@@ -1393,6 +1456,259 @@ private struct TranscriptSection: View {
 
     private func color(_ id: Int?) -> Color {
         guard let id else { return .secondary }
-        return Self.palette[id % Self.palette.count]
+        return Self.palette[abs(id) % Self.palette.count]
+    }
+}
+
+// MARK: - Sharing
+
+/// Stitches a recording's 1-minute clips into one `.m4a` in a temp folder so
+/// it can be handed to the system share sheet as a single file.
+enum RecordingExporter {
+    enum ExportError: LocalizedError {
+        case archiveUnavailable
+        case noAudio
+        case exportFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .archiveUnavailable: return "Your recordings couldn't be opened. Restart the app and try again."
+            case .noAudio: return "The audio for this recording is no longer available. It may have been deleted or is empty."
+            case .exportFailed: return "The audio couldn't be prepared for sharing. Try again."
+            }
+        }
+    }
+
+    static var exportRoot: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("SharedRecordings", isDirectory: true)
+    }
+
+    /// Removes files from previous shares; called before each new export.
+    static func purgeOldExports() {
+        try? FileManager.default.removeItem(at: exportRoot)
+    }
+
+    static func fileName(title: String?, startedAt: Date?) -> String {
+        var base = "No Touch"
+        if let startedAt {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "yyyy-MM-dd HH.mm"
+            base += " \(f.string(from: startedAt))"
+        }
+        let cleanedTitle = (title ?? "")
+            .components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<>\n\r"))
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedTitle.isEmpty {
+            base += " - \(String(cleanedTitle.prefix(60)))"
+        }
+        return base + ".m4a"
+    }
+
+    static func export(
+        chunkIDs: [UUID],
+        title: String?,
+        startedAt: Date?,
+        coordinator: SessionCoordinator?
+    ) async throws -> URL {
+        guard let coordinator else { throw ExportError.archiveUnavailable }
+        purgeOldExports()
+        let folder = exportRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let output = folder.appendingPathComponent(fileName(title: title, startedAt: startedAt))
+        try await writeAudio(chunkIDs: chunkIDs, to: output, coordinator: coordinator)
+        return output
+    }
+
+    /// Maximum clips stitched in one `AVMutableComposition` pass so multi-hour
+    /// exports (hundreds of 1-min clips) never exceed iOS's ~256 FD limit.
+    private static let stitchBatchSize = 48
+
+    /// Writes the given clips as one `.m4a` at `output` (single clips are
+    /// copied as-is; multiple clips are stitched in bounded batches).
+    static func writeAudio(
+        chunkIDs: [UUID],
+        to output: URL,
+        coordinator: SessionCoordinator
+    ) async throws {
+        let store = coordinator.archiveStore()
+        let fm = FileManager.default
+
+        var sources: [URL] = []
+        for chunkID in chunkIDs {
+            if let url = try? await store.audioFileURL(chunkID: chunkID),
+               let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
+               size.intValue > 0 {
+                sources.append(url)
+            }
+        }
+        guard !sources.isEmpty else { throw ExportError.noAudio }
+
+        try await stitchBatched(sources: sources, to: output)
+    }
+
+    private static func stitchBatched(sources: [URL], to output: URL) async throws {
+        let fm = FileManager.default
+        if sources.count == 1 {
+            try fm.copyItem(at: sources[0], to: output)
+            return
+        }
+        if sources.count <= stitchBatchSize {
+            try await stitchSinglePass(sources: sources, to: output)
+            return
+        }
+
+        let stagingDir = fm.temporaryDirectory
+            .appendingPathComponent("NoTouchStitch-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stagingDir) }
+
+        var current = sources
+        var round = 0
+        while current.count > stitchBatchSize {
+            var nextRound: [URL] = []
+            var offset = 0
+            var batchIndex = 0
+            while offset < current.count {
+                try Task.checkCancellation()
+                let end = min(offset + stitchBatchSize, current.count)
+                let slice = Array(current[offset..<end])
+                if slice.count == 1 {
+                    nextRound.append(slice[0])
+                } else {
+                    let batchURL = stagingDir.appendingPathComponent("r\(round)-b\(batchIndex).m4a")
+                    do {
+                        try await stitchSinglePass(sources: slice, to: batchURL)
+                        nextRound.append(batchURL)
+                    } catch ExportError.noAudio {
+                        // All clips in this slice were unreadable; skip cleanly.
+                    }
+                }
+                offset = end
+                batchIndex += 1
+            }
+            guard !nextRound.isEmpty else { throw ExportError.noAudio }
+            current = nextRound
+            round += 1
+        }
+        if current.count == 1 {
+            try fm.copyItem(at: current[0], to: output)
+        } else {
+            try await stitchSinglePass(sources: current, to: output)
+        }
+    }
+
+    private static func stitchSinglePass(sources: [URL], to output: URL) async throws {
+        let composition = AVMutableComposition()
+        guard let track = composition.addMutableTrack(
+            withMediaType: .audio,
+            preferredTrackID: kCMPersistentTrackID_Invalid
+        ) else {
+            throw ExportError.exportFailed("Could not create audio track")
+        }
+        var cursor = CMTime.zero
+        for url in sources {
+            try Task.checkCancellation()
+            let asset = AVURLAsset(url: url)
+            // Skip unreadable clips rather than failing the whole share.
+            guard let sourceTrack = try? await asset.loadTracks(withMediaType: .audio).first,
+                  let range = try? await sourceTrack.load(.timeRange),
+                  range.duration.seconds > 0 else { continue }
+            try track.insertTimeRange(range, of: sourceTrack, at: cursor)
+            cursor = cursor + range.duration
+        }
+        guard cursor.seconds > 0 else { throw ExportError.noAudio }
+
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetAppleM4A) else {
+            throw ExportError.exportFailed("Export session unavailable")
+        }
+        if #available(iOS 18.0, *) {
+            try await session.export(to: output, as: .m4a)
+        } else {
+            session.outputURL = output
+            session.outputFileType = .m4a
+            nonisolated(unsafe) let unsafeSession = session
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                unsafeSession.exportAsynchronously { continuation.resume() }
+            }
+            if unsafeSession.status != .completed {
+                throw ExportError.exportFailed(unsafeSession.error?.localizedDescription ?? "unknown error")
+            }
+        }
+    }
+}
+
+struct ShareableFile: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// `UIActivityViewController` bridge — ShareLink needs the file up front,
+/// but the merged audio is only produced when the user taps Share.
+struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+private struct ShareRecordingButton: View {
+    let title: String?
+    let startedAt: Date?
+    let chunkIDs: [UUID]
+    @ObservedObject var model: PhoneRecorderModel
+
+    @State private var isExporting = false
+    @State private var shareFile: ShareableFile?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Button {
+            Task { await share() }
+        } label: {
+            if isExporting {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Image(systemName: "square.and.arrow.up")
+            }
+        }
+        .buttonStyle(.bordered)
+        .disabled(isExporting || chunkIDs.isEmpty)
+        .accessibilityLabel("Share recording")
+        .accessibilityIdentifier("shareRecordingButton")
+        .sheet(item: $shareFile) { file in
+            ActivityShareSheet(items: [file.url])
+                .presentationDetents([.medium, .large])
+                .ignoresSafeArea()
+        }
+        .alert(
+            "Couldn't share recording",
+            isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(errorMessage ?? "")
+        }
+    }
+
+    private func share() async {
+        isExporting = true
+        defer { isExporting = false }
+        do {
+            let url = try await RecordingExporter.export(
+                chunkIDs: chunkIDs,
+                title: title,
+                startedAt: startedAt,
+                coordinator: model.coordinator
+            )
+            shareFile = ShareableFile(url: url)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 }

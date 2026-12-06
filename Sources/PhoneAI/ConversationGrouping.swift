@@ -101,7 +101,7 @@ public struct ConversationGroupingHeuristic: Sendable {
         segments: [TranscriptSegment],
         limit: Int
     ) -> [BoundaryCandidate] {
-        let byID = Dictionary(uniqueKeysWithValues: segments.map { ($0.id, $0) })
+        let byID = Dictionary(segments.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         var candidates: [BoundaryCandidate] = []
         for i in 1..<groups.count where groups[i - 1].sessionID == groups[i].sessionID {
             guard

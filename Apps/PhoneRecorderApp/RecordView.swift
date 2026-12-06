@@ -23,10 +23,10 @@ struct RecordView: View {
             if isMicrophoneDenied {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
-                        Label("Microphone access denied", systemImage: "mic.slash.fill")
+                        Label("Microphone access is off", systemImage: "mic.slash.fill")
                             .font(.headline)
                             .foregroundStyle(.red)
-                        Text("No Touch needs microphone permission to record conversations on this iPhone. Enable Microphone access in Settings, then return here to start your day.")
+                        Text("No Touch needs the microphone to record on this iPhone. Turn on Microphone in Settings, then come back to start your day.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         Button {
@@ -44,7 +44,7 @@ struct RecordView: View {
 
             if live.isLive && live.source == .watch && state != .recording {
                 Section {
-                    Label("An Apple Watch recording session is currently active.", systemImage: "applewatch.radiowaves.left.and.right")
+                    Label("Your Apple Watch is recording right now.", systemImage: "applewatch.radiowaves.left.and.right")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -54,11 +54,11 @@ struct RecordView: View {
                 statusHeader
                 controls
             } footer: {
-                Text("Records in 1-minute audio clips on this iPhone and feeds them into the same local transcription and conversation archive as Apple Watch recordings. Capture continues with the screen locked where iOS permits.")
+                Text("Records on this iPhone in 1-minute clips. They're transcribed and organized just like Apple Watch recordings. Recording continues while your iPhone is locked.")
             }
 
             if let failure = session?.failureReason {
-                Section("Failure reason") {
+                Section("What happened") {
                     VStack(alignment: .leading, spacing: 4) {
                         Label(Self.failureTitle(failure), systemImage: "exclamationmark.triangle.fill")
                             .font(.subheadline.weight(.semibold))
@@ -66,16 +66,13 @@ struct RecordView: View {
                         Text(Self.failureDetail(failure))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
-                        Text("Code: \(failure.rawValue)")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.tertiary)
                     }
                     .padding(.vertical, 2)
                 }
             }
 
             if let error = model.phoneCaptureError {
-                Section("Error") {
+                Section("Problem") {
                     Label(error, systemImage: "exclamationmark.circle.fill")
                         .font(.footnote)
                         .foregroundStyle(.red)
@@ -83,15 +80,15 @@ struct RecordView: View {
             }
 
             Section("Session") {
-                LabeledContent("State", value: state.rawValue)
-                LabeledContent("Chunks recorded", value: "\(model.phoneFinalizedCount)")
-                LabeledContent("Archived in pipeline", value: "\(model.phoneArchivedCount)")
+                LabeledContent("Status", value: state.displayName)
+                LabeledContent("Clips recorded", value: "\(model.phoneFinalizedCount)")
+                LabeledContent("Saved to library", value: "\(model.phoneArchivedCount)")
                 if model.phonePendingIngestCount > 0 {
-                    LabeledContent("Pending archive", value: "\(model.phonePendingIngestCount)")
+                    LabeledContent("Waiting to save", value: "\(model.phonePendingIngestCount)")
                 }
                 LabeledContent("Interruption gaps", value: "\(gaps.count)")
                 if let confirmed = session?.lastConfirmedCaptureAt {
-                    LabeledContent("Last confirmed") {
+                    LabeledContent("Last audio saved") {
                         Text(confirmed, style: .relative) + Text(" ago")
                     }
                 }
@@ -130,7 +127,7 @@ struct RecordView: View {
                 } header: {
                     Text("Interruption gaps")
                 } footer: {
-                    Text("Gaps mark intervals without confirmed audio, not silence.")
+                    Text("Gaps are times when no audio was recorded. They don't mean it was quiet.")
                 }
             }
         }
@@ -269,15 +266,15 @@ struct RecordView: View {
         let gapSuffix = gaps.isEmpty ? "" : " · \(gaps.count) \(gaps.count == 1 ? "gap" : "gaps")"
         switch state {
         case .idle:
-            return "iPhone microphone inactive"
+            return "Microphone is off"
         case .recording:
-            return "\(model.phoneFinalizedCount) \(model.phoneFinalizedCount == 1 ? "chunk" : "chunks") saved\(gapSuffix)"
+            return "\(model.phoneFinalizedCount) \(model.phoneFinalizedCount == 1 ? "clip" : "clips") saved\(gapSuffix)"
         case .paused:
-            return "Microphone paused · \(model.phoneFinalizedCount) saved\(gapSuffix)"
+            return "Microphone paused · \(model.phoneFinalizedCount) \(model.phoneFinalizedCount == 1 ? "clip" : "clips") saved\(gapSuffix)"
         case .interrupted:
-            return "Capture interrupted · tap Resume to continue"
+            return "Recording interrupted · Tap Resume to continue"
         case .stopped:
-            return "Session ended · \(model.phoneFinalizedCount) \(model.phoneFinalizedCount == 1 ? "chunk" : "chunks") saved\(gapSuffix)"
+            return "Day ended · \(model.phoneFinalizedCount) \(model.phoneFinalizedCount == 1 ? "clip" : "clips") saved\(gapSuffix)"
         }
     }
 
@@ -301,30 +298,23 @@ struct RecordView: View {
     }
 
     private static func failureTitle(_ reason: FailureReason) -> String {
-        switch reason {
-        case .microphoneDenied: return "Microphone permission denied"
-        case .lowStorage: return "Low device storage"
-        case .lowBattery: return "Low battery"
-        case .audioSessionInterrupted: return "Audio session interrupted"
-        case .unrecoverableTermination: return "App terminated during capture"
-        case .unknown: return "Capture interrupted"
-        }
+        reason.displayTitle
     }
 
     private static func failureDetail(_ reason: FailureReason) -> String {
         switch reason {
         case .microphoneDenied:
-            return "Allow Microphone access in iPhone Settings, then tap Resume or Start day."
+            return "Turn on Microphone access in Settings, then tap Resume or Start day."
         case .lowStorage:
-            return "Free up storage space on this iPhone before resuming recording."
+            return "Free up some storage on this iPhone, then tap Resume."
         case .lowBattery:
-            return "Charge this iPhone before resuming recording."
+            return "Charge your iPhone, then tap Resume."
         case .audioSessionInterrupted:
-            return "Another app, call, or system alert took control of audio."
+            return "A call, another app, or an alert used the microphone. Tap Resume to keep recording."
         case .unrecoverableTermination:
-            return "The app stopped unexpectedly while recording. Completed chunks were preserved; tap Resume to continue this day."
+            return "The app closed unexpectedly while recording. Everything recorded up to that point was saved. Tap Resume to continue your day."
         case .unknown:
-            return "Recording stopped unexpectedly. Tap Resume to restore capture."
+            return "Recording stopped unexpectedly. Tap Resume to continue."
         }
     }
 
@@ -333,6 +323,6 @@ struct RecordView: View {
         if let end = gap.endedAt {
             return "\(start) – \(end.formatted(date: .omitted, time: .standard))"
         }
-        return "Started \(start) – ongoing"
+        return "Since \(start)"
     }
 }

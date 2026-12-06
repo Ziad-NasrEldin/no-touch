@@ -32,11 +32,11 @@ public enum AudioChunkDecoder {
         }
 
         let sourceFormat = file.processingFormat
-        let sourceSeconds = Double(file.length) / sourceFormat.sampleRate
-        guard sourceFormat.sampleRate > 0, file.length > 0 else {
+        guard sourceFormat.sampleRate.isFinite, sourceFormat.sampleRate > 0, file.length > 0 else {
             throw PhoneAIError.audioDecodingFailed("\(url.lastPathComponent) is empty or has an invalid format")
         }
-        guard sourceSeconds <= maxSeconds else {
+        let sourceSeconds = Double(file.length) / sourceFormat.sampleRate
+        guard sourceSeconds.isFinite, sourceSeconds <= maxSeconds else {
             throw PhoneAIError.inputExceedsBound(
                 "\(url.lastPathComponent) is \(String(format: "%.1f", sourceSeconds))s, bound is \(maxSeconds)s"
             )
@@ -53,7 +53,12 @@ public enum AudioChunkDecoder {
             throw PhoneAIError.audioDecodingFailed("could not build target PCM format")
         }
 
-        let framesToRead = AVAudioFrameCount(min(file.length, AVAudioFramePosition(maxSeconds * sourceFormat.sampleRate)))
+        let maxSourceFrames = min(Double(Int64(UInt32.max)), maxSeconds * sourceFormat.sampleRate)
+        let clampedFrames = min(file.length, AVAudioFramePosition(maxSourceFrames))
+        guard clampedFrames > 0, clampedFrames <= AVAudioFramePosition(UInt32.max) else {
+            throw PhoneAIError.inputExceedsBound("\(url.lastPathComponent) exceeds frame buffer bound")
+        }
+        let framesToRead = AVAudioFrameCount(clampedFrames)
         guard
             let inputBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: framesToRead)
         else {
@@ -73,7 +78,11 @@ public enum AudioChunkDecoder {
         }
         converter.primeMethod = .none
         let ratio = Double(targetSampleRate) / sourceFormat.sampleRate
-        let outputCapacity = AVAudioFrameCount(Double(inputBuffer.frameLength) * ratio) + 64
+        let rawOutputFrames = Double(inputBuffer.frameLength) * ratio + 64
+        guard rawOutputFrames.isFinite, rawOutputFrames > 0, rawOutputFrames < Double(UInt32.max) else {
+            throw PhoneAIError.audioDecodingFailed("invalid converted frame capacity for \(url.lastPathComponent)")
+        }
+        let outputCapacity = AVAudioFrameCount(rawOutputFrames)
         guard
             let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: outputCapacity)
         else {

@@ -28,6 +28,8 @@
 		A1A1A1A1A1A1A1A1A1A1A105 /* RecorderWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A1A1A1A1A1A1A1A1A1A1A113 /* RecorderWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A1A1A1A1A1A1A1A1A1A1A106 /* BackgroundKeepAlive.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1A1A1A1A1A1A1A1A1A1A115 /* BackgroundKeepAlive.swift */; };
 		A1A1A1A1A1A1A1A1A1A1A107 /* RecordView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1A1A1A1A1A1A1A1A1A1A116 /* RecordView.swift */; };
+		A1A1A1A1A1A1A1A1A1A1A108 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A1A1A1A1A1A1A1A1A1A1A117 /* PrivacyInfo.xcprivacy */; };
+		A1A1A1A1A1A1A1A1A1A1A109 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A1A1A1A1A1A1A1A1A1A1A117 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -91,6 +93,8 @@
 		A1A1A1A1A1A1A1A1A1A1A114 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A1A1A1A1A1A1A1A1A1A1A115 /* BackgroundKeepAlive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundKeepAlive.swift; sourceTree = "<group>"; };
 		A1A1A1A1A1A1A1A1A1A1A116 /* RecordView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordView.swift; sourceTree = "<group>"; };
+		A1A1A1A1A1A1A1A1A1A1A117 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		A1A1A1A1A1A1A1A1A1A1A118 /* PhoneRecorderApp.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PhoneRecorderApp.entitlements; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -155,6 +159,7 @@
 				A1A1A1A1A1A1A1A1A1A1A112 /* LiveRecordingStatus.swift */,
 				A1A1A1A1A1A1A1A1A1A1A115 /* BackgroundKeepAlive.swift */,
 				A1A1A1A1A1A1A1A1A1A1A116 /* RecordView.swift */,
+				A1A1A1A1A1A1A1A1A1A1A118 /* PhoneRecorderApp.entitlements */,
 				F0F0F0F0F0F0F0F0F0F0F044 /* Info.plist */,
 			);
 			path = PhoneRecorderApp;
@@ -191,6 +196,7 @@
 			isa = PBXGroup;
 			children = (
 				A1A1A1A1A1A1A1A1A1A1A110 /* RecordingActivityAttributes.swift */,
+				A1A1A1A1A1A1A1A1A1A1A117 /* PrivacyInfo.xcprivacy */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -334,6 +340,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				F0F0F0F0F0F0F0F0F0F0F0E2 /* Assets.xcassets in Resources */,
+				A1A1A1A1A1A1A1A1A1A1A108 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -342,6 +349,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				F0F0F0F0F0F0F0F0F0F0F0E3 /* Assets.xcassets in Resources */,
+				A1A1A1A1A1A1A1A1A1A1A109 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -511,8 +519,9 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Apps/PhoneRecorderApp/PhoneRecorderApp.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = 377QC32T9T;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/PhoneRecorderApp/Info.plist;
@@ -521,7 +530,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1;
+				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ziadahmed.WatchRecorder;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -534,8 +543,9 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Apps/PhoneRecorderApp/PhoneRecorderApp.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = 377QC32T9T;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/PhoneRecorderApp/Info.plist;
@@ -544,7 +554,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1;
+				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ziadahmed.WatchRecorder;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -558,7 +568,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = 377QC32T9T;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/WatchRecorderApp/Info.plist;
@@ -566,7 +576,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1;
+				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ziadahmed.WatchRecorder.watchkitapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -582,7 +592,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = 377QC32T9T;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/WatchRecorderApp/Info.plist;
@@ -590,7 +600,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1;
+				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ziadahmed.WatchRecorder.watchkitapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -605,7 +615,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = 377QC32T9T;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/RecorderWidgets/Info.plist;
@@ -615,7 +625,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1;
+				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ziadahmed.WatchRecorder.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -629,7 +639,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 10;
+				CURRENT_PROJECT_VERSION = 14;
 				DEVELOPMENT_TEAM = 377QC32T9T;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/RecorderWidgets/Info.plist;
@@ -639,7 +649,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1;
+				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ziadahmed.WatchRecorder.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

@@ -6,6 +6,8 @@ import RecorderContracts
 public enum CaptureEngineEvent: Sendable {
     case interruptionBegan
     case interruptionEnded(shouldResume: Bool)
+    case mediaServicesReset
+    case routeChanged
     case encodeError(String)
 }
 
@@ -87,7 +89,11 @@ public final class AVChunkRecorder: NSObject, CaptureEngine, AVAudioRecorderDele
 
     public static func activateAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
+        #if os(iOS)
+        try session.setCategory(.record, mode: .default, options: [.allowBluetooth])
+        #else
         try session.setCategory(.record, mode: .default)
+        #endif
         // The encoder resamples into the requested 16 kHz container rate
         // regardless of the hardware sample rate.
         try session.setActive(true)
@@ -101,48 +107,85 @@ public final class AVChunkRecorder: NSObject, CaptureEngine, AVAudioRecorderDele
         #endif
     }
 
-    /// Process-wide interruption stream. The observer intentionally lives for
-    /// the process lifetime; the closure only extracts Sendable primitives so
-    /// nothing non-Sendable crosses into the service.
+    /// Multicast process-wide audio-session event stream so multiple
+    /// subscribers never fight over a single-consumer `AsyncStream`.
     public static func interruptionEvents() -> AsyncStream<CaptureEngineEvent> {
-        interruptionStream
+        eventBroadcaster.stream()
     }
 
-    private static let interruptionStream: AsyncStream<CaptureEngineEvent> = {
-        AsyncStream { continuation in
+    private static let eventBroadcaster = AudioSessionEventBroadcaster()
+
+    private final class AudioSessionEventBroadcaster: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuations: [UUID: AsyncStream<CaptureEngineEvent>.Continuation] = [:]
+
+        init() {
+            let center = NotificationCenter.default
             // Tokens intentionally retained by NotificationCenter for the
             // process lifetime; nothing non-Sendable leaves the closures.
-            _ = NotificationCenter.default.addObserver(
+            _ = center.addObserver(
                 forName: AVAudioSession.interruptionNotification,
                 object: nil,
                 queue: nil
-            ) { notification in
+            ) { [weak self] notification in
                 guard
                     let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                     let type = AVAudioSession.InterruptionType(rawValue: raw)
                 else { return }
                 switch type {
                 case .began:
-                    continuation.yield(.interruptionBegan)
+                    self?.yield(.interruptionBegan)
                 case .ended:
                     let options = (notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt)
                         .map { AVAudioSession.InterruptionOptions(rawValue: $0) } ?? []
-                    continuation.yield(.interruptionEnded(shouldResume: options.contains(.shouldResume)))
+                    self?.yield(.interruptionEnded(shouldResume: options.contains(.shouldResume)))
                 @unknown default:
                     break
                 }
             }
-            #if os(iOS)
-            _ = NotificationCenter.default.addObserver(
+            _ = center.addObserver(
                 forName: AVAudioSession.mediaServicesWereResetNotification,
                 object: nil,
                 queue: nil
-            ) { _ in
-                continuation.yield(.interruptionBegan)
+            ) { [weak self] _ in
+                self?.yield(.mediaServicesReset)
             }
-            #endif
+            _ = center.addObserver(
+                forName: AVAudioSession.routeChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                guard
+                    let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                    let reason = AVAudioSession.RouteChangeReason(rawValue: raw)
+                else { return }
+                if reason == .oldDeviceUnavailable || reason == .categoryChange || reason == .override {
+                    self?.yield(.routeChanged)
+                }
+            }
         }
-    }()
+
+        func stream() -> AsyncStream<CaptureEngineEvent> {
+            AsyncStream { continuation in
+                let id = UUID()
+                lock.lock()
+                continuations[id] = continuation
+                lock.unlock()
+                continuation.onTermination = { [weak self] _ in
+                    self?.lock.lock()
+                    self?.continuations.removeValue(forKey: id)
+                    self?.lock.unlock()
+                }
+            }
+        }
+
+        private func yield(_ event: CaptureEngineEvent) {
+            lock.lock()
+            let sinks = Array(continuations.values)
+            lock.unlock()
+            for sink in sinks { sink.yield(event) }
+        }
+    }
 
     public let fileURL: URL
     private let onEvent: @Sendable (CaptureEngineEvent) -> Void
