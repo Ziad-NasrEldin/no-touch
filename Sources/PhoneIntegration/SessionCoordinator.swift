@@ -1021,16 +1021,18 @@ public actor SessionCoordinator {
     /// Speaker-separation models live next to the installed speech model.
     /// False until the speech model is installed.
     public func speakerModelsInstalled() async -> Bool {
-        guard let speech = await transcriber.installSnapshot().installDirectory else { return false }
-        return SpeakerModels.isInstalled(forSpeechInstall: URL(fileURLWithPath: speech, isDirectory: true))
+        guard let speech = await transcriber.resolvedInstallDirectory() else { return false }
+        return SpeakerModels.isInstalled(forSpeechInstall: speech)
     }
 
     /// Explicit user action only (part of "Install models").
     public func installSpeakerModels() async throws {
-        guard let speech = await transcriber.installSnapshot().installDirectory else {
+        // Must be the resolved absolute folder: the stored path can be relative,
+        // which resolved against "/" and failed with a permission error.
+        guard let speech = await transcriber.resolvedInstallDirectory() else {
             throw RecorderError.modelNotReady
         }
-        try await SpeakerModels.install(forSpeechInstall: URL(fileURLWithPath: speech, isDirectory: true))
+        try await SpeakerModels.install(forSpeechInstall: speech)
         await emit(.info, "integration.speaker_models_installed", [:])
     }
     public func cancelModelInstalls() async {

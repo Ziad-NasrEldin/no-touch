@@ -186,6 +186,13 @@ public actor SpeechTranscriptionAdapter: SpeechTranscriptionAdapterProtocol, Eng
         await installController.snapshot()
     }
 
+    /// Absolute on-disk speech model folder. The snapshot's `installDirectory`
+    /// may be stored relative to the model directory, so never build a file
+    /// URL from it directly.
+    public func resolvedInstallDirectory() async -> URL? {
+        await installController.resolvedInstallDirectory()
+    }
+
     // MARK: - Internals
 
     /// Loads the engine while publishing a "preparing model" activity so the
