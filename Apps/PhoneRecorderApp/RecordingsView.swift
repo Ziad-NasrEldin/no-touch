@@ -1571,13 +1571,17 @@ private struct CategoryChip: View {
 
 /// Transcript rendered as speaker turns: consecutive segments from the same
 /// speaker (within the same clip) merge into one block.
-private struct TranscriptSection: View {
+struct TranscriptSection: View {
+    @ObservedObject private var voices = VoiceDirectory.shared
+    @State private var matches = [VoiceKey: VoiceMatch]()
+    @State private var selected: VoiceKey?
+    private var chunks: Set<UUID> { Set(segments.map(\.chunkID)) }
     let segments: [TranscriptSegment]
     let origin: Date?
 
     private struct Turn: Identifiable {
         let id: UUID
-        let speakerID: Int?
+        let key: VoiceKey?
         let time: Date?
         var text: String
     }
@@ -1590,31 +1594,57 @@ private struct TranscriptSection: View {
             if key == lastKey, !out.isEmpty {
                 out[out.count - 1].text += " " + seg.text
             } else {
-                out.append(Turn(id: seg.id, speakerID: seg.speakerID, time: seg.wallStartTime, text: seg.text))
+                out.append(Turn(id: seg.id, key: seg.speakerID.map { VoiceKey(seg.chunkID, $0) }, time: seg.wallStartTime, text: seg.text))
             }
             lastKey = key
         }
         return out
     }
 
-    private var speakerCount: Int { Set(segments.compactMap(\.speakerID)).count }
+    private var identities: [VoiceKey: Int] {
+        var result = [VoiceKey: Int]()
+        var known = [UUID: Int]()
+        var next = 0
+        for segment in segments {
+            guard let speaker = segment.speakerID else { continue }
+            let key = VoiceKey(segment.chunkID, speaker)
+            guard result[key] == nil else { continue }
+            if let person = matches[key]?.person, let index = known[person] {
+                result[key] = index
+            } else {
+                result[key] = next
+                if let person = matches[key]?.person { known[person] = next }
+                next += 1
+            }
+        }
+        return result
+    }
 
     static let palette: [Color] = [.blue, .orange, .green, .pink, .teal, .indigo, .brown]
 
     var body: some View {
+        let numbers = identities
+        let speakerCount = Set(numbers.values).count
         Section {
+            if let failure = voices.failure { Text(failure).foregroundStyle(.red) }
             if segments.isEmpty {
                 Text("Not transcribed yet.").foregroundStyle(.secondary)
             } else {
                 ForEach(turns) { turn in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            Circle()
-                                .fill(color(turn.speakerID))
-                                .frame(width: 8, height: 8)
-                            Text(label(turn.speakerID))
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(color(turn.speakerID))
+                            if let key = turn.key, let index = numbers[key] {
+                                Button { selected = key } label: {
+                                    HStack(spacing: 6) {
+                                        Circle().frame(width: 8, height: 8)
+                                        Text(label(key, index))
+                                        Image(systemName: "chevron.down").font(.caption2)
+                                    }
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(color(index))
+                                    .frame(minHeight: 32).contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                            } else { Text("Speaker").font(.caption).foregroundStyle(.secondary) }
                             Spacer()
                             if let time = turn.time {
                                 Text(time.formatted(date: .omitted, time: .standard))
@@ -1632,11 +1662,18 @@ private struct TranscriptSection: View {
         } header: {
             Text(speakerCount > 1 ? "Transcript · \(speakerCount) speakers" : "Transcript")
         }
+        .task(id: chunks) {
+            await voices.refresh()
+            matches = await voices.matches(chunks)
+        }
+        .onReceive(voices.$people) { _ in Task { matches = await voices.matches(chunks) } }
+        .sheet(item: $selected) { key in VoicePicker(key: key, match: matches[key]) }
     }
 
-    private func label(_ id: Int?) -> String {
-        guard let id else { return "Speaker" }
-        return "Speaker \(id + 1)"
+    private func label(_ key: VoiceKey, _ index: Int) -> String {
+        guard let match = matches[key], let person = voices.people.first(where: { $0.id == match.person })
+        else { return "Speaker \(index + 1)" }
+        return match.suggested ? "\(person.name)? \(match.score)%" : person.name
     }
 
     private func color(_ id: Int?) -> Color {

@@ -1,5 +1,6 @@
 #if DEBUG
 import Foundation
+import PhoneStorage
 import RecorderContracts
 
 /// DEBUG-only sample library for visual review of layouts on Simulator.
@@ -8,6 +9,22 @@ import RecorderContracts
 enum UIFixtures {
     static var isEnabled: Bool {
         UserDefaults.standard.bool(forKey: "NoTouchUIFixtures")
+    }
+
+    @MainActor static func seedVoices(_ archive: SQLiteArchiveStore) async throws {
+        let choices: [VoiceChoice] = [.me, .new("Ahmad"), .new("Sarah"), .new("مريم")]
+        for (index, choice) in choices.enumerated() {
+            let chunk = UUID()
+            var vector = [Float](repeating: 0, count: 6)
+            vector[index] = 1
+            let segment = TranscriptSegment(chunkID: chunk, sessionID: UUID(), startTime: 0,
+                endTime: 1, text: "Sample", speakerID: 0, speakerEmbedding: vector)
+            try await archive.upsertTranscriptSegments([segment])
+            try await archive.labelVoice(VoiceKey(chunk, 0), as: choice)
+        }
+        for recording in cachedDays.flatMap(\.recordings) {
+            try await archive.upsertTranscriptSegments(recording.segments)
+        }
     }
 
     private struct Line {
@@ -25,7 +42,9 @@ enum UIFixtures {
                 endTime: line.offset + 8,
                 wallStartTime: start.addingTimeInterval(line.offset),
                 text: line.text,
-                speakerID: line.speaker
+                speakerID: line.speaker,
+                speakerEmbedding: line.speaker == 0 ? [1,0,0,0,0,0] :
+                    line.speaker == 1 ? [0,0.751,0,0,0.660,0] : [0,0,0,0,0,1]
             )
         }
     }

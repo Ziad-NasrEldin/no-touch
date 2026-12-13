@@ -660,7 +660,21 @@ struct PhoneRecorderApp: App {
 
     var body: some Scene {
         WindowGroup {
+            #if DEBUG
+            if UIFixtures.isEnabled, UserDefaults.standard.bool(forKey: "NoTouchVoiceDemo"),
+               let recording = UIFixtures.cachedDays.flatMap(\.recordings).first(where: { $0.title == "Daily standup" }) {
+                NavigationStack {
+                    List { TranscriptSection(segments: recording.segments, origin: recording.startedAt) }
+                        .readableContentWidth()
+                        .navigationTitle(recording.displayTitle)
+                        .toolbar { NavigationLink("People") { PeopleView() } }
+                }
+            } else {
+                RootView(model: model, live: model.live)
+            }
+            #else
             RootView(model: model, live: model.live)
+            #endif
         }
         .onChange(of: scenePhase) { _, phase in
             model.scenePhaseChanged(phase)

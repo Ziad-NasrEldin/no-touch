@@ -196,6 +196,11 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
             }
             guard !turns.isEmpty else { return }
             segments = Self.splitBySpeaker(segments, turns: turns)
+            for index in segments.indices {
+                if let id = segments[index].speakerID {
+                    segments[index].speakerEmbedding = result.speakerCentroidEmbeddings[id]
+                }
+            }
         } catch {
             // A load failure (corrupt/missing files) would repeat on every
             // chunk; stop trying until the engine is reloaded.

@@ -1,4 +1,5 @@
 import PhoneAI
+import PhoneStorage
 import SwiftUI
 import RecorderContracts
 import PhoneIntegration
@@ -117,6 +118,11 @@ struct ContentView: View {
             }
 
             Section {
+                NavigationLink {
+                    PeopleView()
+                } label: {
+                    Label("People", systemImage: "person.2")
+                }
                 NavigationLink {
                     ExportDataView(model: model)
                 } label: {
@@ -454,7 +460,8 @@ final class DataExportController: ObservableObject {
         let conversations = days.flatMap {
             $0.conversations.sorted { ($0.startedAt ?? .distantPast) < ($1.startedAt ?? .distantPast) }
         }
-        guard !recordings.isEmpty || !conversations.isEmpty else {
+        let profiles = content == .everything ? try await coordinator.voiceStore.voiceProfiles() : nil
+        guard !recordings.isEmpty || !conversations.isEmpty || profiles?.isEmpty == false else {
             throw DataExportError.nothingToExport
         }
 
@@ -516,6 +523,14 @@ final class DataExportController: ObservableObject {
         try Task.checkCancellation()
         stage = "Writing transcripts…"
 
+        var names = [VoiceKey: String]()
+        if let profiles {
+            let ids = Set(recordings.flatMap(\.chunkIDs) + conversations.flatMap { $0.segments.map(\.chunkID) })
+            let matches = try await coordinator.voiceStore.voiceMatches(chunks: ids)
+            for (key, match) in matches where !match.suggested {
+                names[key] = profiles.first { $0.id == match.person }?.name
+            }
+        }
         if content.includesText {
             for recording in recordings where recording.transcript != nil || recording.summary != nil {
                 let url = try uniqueURL(
@@ -523,7 +538,7 @@ final class DataExportController: ObservableObject {
                     base: Self.baseName(title: recording.title, startedAt: recording.startedAt),
                     ext: "txt"
                 )
-                try Self.transcriptText(for: recording).write(to: url, atomically: true, encoding: .utf8)
+                try Self.transcriptText(for: recording, names: names).write(to: url, atomically: true, encoding: .utf8)
                 files.append(url)
             }
             for conversation in conversations {
@@ -532,7 +547,7 @@ final class DataExportController: ObservableObject {
                     base: Self.baseName(title: conversation.title ?? "Conversation", startedAt: conversation.startedAt),
                     ext: "md"
                 )
-                try Self.conversationMarkdown(for: conversation).write(to: url, atomically: true, encoding: .utf8)
+                try Self.conversationMarkdown(for: conversation, names: names).write(to: url, atomically: true, encoding: .utf8)
                 files.append(url)
             }
         }
@@ -540,6 +555,7 @@ final class DataExportController: ObservableObject {
         let document = ExportDocument(
             app: "No Touch",
             exportedAt: Date(),
+            voiceProfiles: profiles,
             recordings: recordings.map { recording in
                 ExportDocument.Recording(
                     id: recording.id,
@@ -551,7 +567,7 @@ final class DataExportController: ObservableObject {
                     category: recording.category,
                     audioFile: audioPathByRecording[recording.id],
                     transcript: content.includesText ? recording.transcript : nil,
-                    segments: content.includesText ? recording.segments.map(ExportDocument.Segment.init) : []
+                    segments: content.includesText ? recording.segments.map { ExportDocument.Segment($0, names: names) } : []
                 )
             },
             conversations: content.includesText ? conversations.map { conversation in
@@ -564,7 +580,7 @@ final class DataExportController: ObservableObject {
                     summary: conversation.summary,
                     category: conversation.category,
                     transcript: conversation.transcript,
-                    segments: conversation.segments.map(ExportDocument.Segment.init)
+                    segments: conversation.segments.map { ExportDocument.Segment($0, names: names) }
                 )
             } : []
         )
@@ -642,7 +658,7 @@ final class DataExportController: ObservableObject {
         return text
     }
 
-    private static func transcriptLines(_ segments: [TranscriptSegment]) -> [String] {
+    private static func transcriptLines(_ segments: [TranscriptSegment], names: [VoiceKey: String]) -> [String] {
         var lines: [String] = []
         var lastKey: String?
         for segment in segments {
@@ -657,7 +673,7 @@ final class DataExportController: ObservableObject {
                     prefix += "[\(time.formatted(date: .omitted, time: .standard))] "
                 }
                 if let speaker = segment.speakerID {
-                    prefix += "Speaker \(speaker + 1): "
+                    prefix += (names[VoiceKey(segment.chunkID, speaker)] ?? "Speaker \(speaker + 1)") + ": "
                 }
                 lines.append(prefix + text)
             }
@@ -666,7 +682,7 @@ final class DataExportController: ObservableObject {
         return lines
     }
 
-    private static func transcriptText(for recording: RecordingItem) -> String {
+    private static func transcriptText(for recording: RecordingItem, names: [VoiceKey: String]) -> String {
         var out = [recording.displayTitle]
         out.append("\(timeRange(recording.startedAt, recording.endedAt)) · \(RecordingsView.duration(recording.duration))")
         if let category = recording.category { out.append("Category: \(category)") }
@@ -674,18 +690,18 @@ final class DataExportController: ObservableObject {
             out += ["", "Summary", summary]
         }
         out += ["", "Transcript"]
-        let lines = transcriptLines(recording.segments)
+        let lines = transcriptLines(recording.segments, names: names)
         out += lines.isEmpty ? [recording.transcript ?? "Not transcribed yet."] : lines
         return out.joined(separator: "\n") + "\n"
     }
 
-    private static func conversationMarkdown(for conversation: ConversationItem) -> String {
+    private static func conversationMarkdown(for conversation: ConversationItem, names: [VoiceKey: String]) -> String {
         var out = ["# \(conversation.displayTitle)", ""]
         out.append("**When:** \(timeRange(conversation.startedAt, conversation.endedAt))  ")
         out.append("**Length:** \(RecordingsView.duration(conversation.duration))  ")
         if let category = conversation.category { out.append("**Category:** \(category)  ") }
         out += ["", "## Summary", "", conversation.summary ?? "No summary yet.", "", "## Transcript", ""]
-        let lines = transcriptLines(conversation.segments)
+        let lines = transcriptLines(conversation.segments, names: names)
         if lines.isEmpty {
             out.append(conversation.transcript.isEmpty ? "Not transcribed yet." : conversation.transcript)
         } else {
@@ -708,6 +724,7 @@ final class DataExportController: ObservableObject {
             lines.append("- Transcripts: one .txt file per recording, with timestamps and speakers.")
             lines.append("- Conversations: one .md file per conversation, with its title, summary, and transcript.")
         }
+        if content == .everything { lines.append("- Saved voice profiles and samples are included in the JSON file.") }
         lines.append("- No Touch Data.json: all of the above as structured data.")
         lines.append("")
         lines.append("File names start with the date and time the recording began.")
@@ -729,9 +746,13 @@ private struct ExportDocument: Encodable {
     struct Segment: Encodable {
         let startedAt: Date?
         let speaker: Int?
+        let speakerName: String?
+        let chunkID: UUID
         let text: String
 
-        init(_ segment: TranscriptSegment) {
+        init(_ segment: TranscriptSegment, names: [VoiceKey: String]) {
+            chunkID = segment.chunkID
+            speakerName = segment.speakerID.flatMap { names[VoiceKey(segment.chunkID, $0)] }
             startedAt = segment.wallStartTime
             speaker = segment.speakerID.map { $0 + 1 }
             text = segment.text
@@ -765,6 +786,7 @@ private struct ExportDocument: Encodable {
 
     let app: String
     let exportedAt: Date
+    let voiceProfiles: [VoiceProfile]?
     let recordings: [Recording]
     let conversations: [Conversation]
 }
@@ -785,6 +807,10 @@ struct ExportDataView: View {
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
+                if content == .everything {
+                    Text("Includes saved names and voice samples in the JSON file. Only share it with people you trust.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
             }
 
             Section {
@@ -1089,7 +1115,7 @@ struct ModelInfo: Identifiable {
         title: "Speaker labels",
         symbol: "person.2.wave.2",
         purpose: "Tells voices apart so transcripts show who said what: Speaker 1, Speaker 2, and so on.",
-        whyNeeded: "Optional. Without it, every line is labelled just \"Speaker\". It doesn't know names, only that voices differ.",
+        whyNeeded: "Optional. Without it, every line is labelled just \"Speaker\". Tap a speaker to teach the app their name on this device.",
         modelName: "pyannote speaker segmentation and voice embedding",
         engine: "SpeakerKit by Argmax, on device",
         downloadSize: nil

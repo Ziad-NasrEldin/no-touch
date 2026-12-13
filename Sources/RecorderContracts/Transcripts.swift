@@ -39,6 +39,8 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
     /// Diarized speaker label within the source chunk (0-based), nil when
     /// diarization did not run or could not attribute the segment.
     public var speakerID: Int?
+    /// Ingest only. The archive stores one centroid per clip and cluster.
+    public var speakerEmbedding: [Float]?
 
     public init(
         id: UUID = UUID(),
@@ -50,7 +52,8 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
         text: String,
         languageSpans: [LanguageSpan] = [],
         confidence: Double? = nil,
-        speakerID: Int? = nil
+        speakerID: Int? = nil,
+        speakerEmbedding: [Float]? = nil
     ) {
         self.id = id
         self.chunkID = chunkID
@@ -62,6 +65,7 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
         self.languageSpans = languageSpans
         self.confidence = confidence
         self.speakerID = speakerID
+        self.speakerEmbedding = speakerEmbedding
     }
 }
 

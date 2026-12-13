@@ -1036,6 +1036,8 @@ public actor SessionCoordinator {
         await intelligence.readiness()
     }
 
+    public nonisolated var voiceStore: SQLiteArchiveStore { store }
+
     /// The store through the promoted protocol — the app's read/write seam
     /// for sessions, groups, effective metadata, overrides, search,
     /// retention, jobs, and diagnostics. Nonisolated because `store` is a

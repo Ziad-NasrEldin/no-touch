@@ -293,7 +293,8 @@ public actor SpeechTranscriptionAdapter: SpeechTranscriptionAdapterProtocol, Eng
                 text: trimmedText,
                 languageSpans: spans,
                 confidence: confidence,
-                speakerID: engineSegment.speakerID
+                speakerID: engineSegment.speakerID,
+                speakerEmbedding: engineSegment.speakerEmbedding
             ))
         }
         return output

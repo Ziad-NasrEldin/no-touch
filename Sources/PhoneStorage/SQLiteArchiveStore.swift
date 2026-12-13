@@ -46,7 +46,7 @@ public protocol DiagnosticsSink: Sendable {
 /// isolation; actor methods never suspend between them, so multi-statement
 /// transactions are atomic.
 public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
-    private let database: ArchiveDatabase
+    let database: ArchiveDatabase
     private let layout: ArchiveFileLayout
     private let jsonEncoder = JSONEncoder()
     private let jsonDecoder = JSONDecoder()
@@ -75,7 +75,7 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
         try openIfNeeded()
     }
 
-    private func ensureOpen() throws {
+    func ensureOpen() throws {
         try openIfNeeded()
     }
 
@@ -159,6 +159,7 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
         try ensureOpen()
         guard !segments.isEmpty else { return }
         try database.inTransaction {
+            var captured = Set<VoiceKey>()
             for segment in segments {
                 let suppressed = try database.scalarInt(
                     """
@@ -199,6 +200,15 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
                      segment.speakerID.map { .int(Int64($0)) } ?? .null]
                 )
                 try reindex(segment: segment)
+                if let id = segment.speakerID {
+                    let key = VoiceKey(segment.chunkID, id)
+                    if captured.insert(key).inserted {
+                        try captureVoice(key, vector: segment.speakerEmbedding)
+                    }
+                }
+            }
+            for chunk in Set(captured.map(\.chunk)) {
+                try recognize(chunk)
             }
         }
     }
@@ -1337,12 +1347,12 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
         )
     }
 
-    private func encode<T: Encodable>(_ value: T) throws -> String {
+    func encode<T: Encodable>(_ value: T) throws -> String {
         let data = try jsonEncoder.encode(value)
         return String(decoding: data, as: UTF8.self)
     }
 
-    private func decode<T: Decodable>(_ type: T.Type, from string: String) throws -> T {
+    func decode<T: Decodable>(_ type: T.Type, from string: String) throws -> T {
         try jsonDecoder.decode(type, from: Data(string.utf8))
     }
 }

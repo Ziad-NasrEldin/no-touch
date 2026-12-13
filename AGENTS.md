@@ -6,7 +6,8 @@
 
 ## Language & Explicit Non-Goals
 - Primary language is **Saudi/Gulf Arabic** with Arabic–English code-switching; transcribe as spoken, never translate to English.
-- Out of scope: cloud AI/accounts/sync/telemetry; automatic capture restart after reboot or force quit; Phone/FaceTime internal call-audio recording; autonomous Calendar/Reminders/Messages actions; named speaker voiceprints.
+- Out of scope: cloud AI/accounts/sync/telemetry; automatic capture restart after reboot or force quit; Phone/FaceTime internal call-audio recording; autonomous Calendar/Reminders/Messages actions.
+- Named speaker recognition is allowed only fully on device, with no cloud processing.
 
 ## Open Product Decisions
 - Do not silently invent defaults for unresolved owner decisions:

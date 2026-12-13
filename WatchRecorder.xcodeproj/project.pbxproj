@@ -21,6 +21,7 @@
 		F0F0F0F0F0F0F0F0F0F0F0E2 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F0F0F0F0F0F0F0F0F0F0F0E0 /* Assets.xcassets */; };
 		F0F0F0F0F0F0F0F0F0F0F0E3 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F0F0F0F0F0F0F0F0F0F0F0E1 /* Assets.xcassets */; };
 		B2B2B2B2B2B2B2B2B2B2B201 /* AdaptiveLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2B2B2B2B2B2B2B2B2B2B202 /* AdaptiveLayout.swift */; };
+		C5C5C5C5C5C5C5C5C5C5C503 /* PeopleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5C5C5C5C5C5C5C5C5C5C504 /* PeopleView.swift */; };
 		B2B2B2B2B2B2B2B2B2B2B203 /* UIFixtures.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2B2B2B2B2B2B2B2B2B2B204 /* UIFixtures.swift */; };
 		F0F0F0F0F0F0F0F0F0F0F0E5 /* RecordingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0F0F0F0F0F0F0F0F0F0F0E4 /* RecordingsView.swift */; };
 		A1A1A1A1A1A1A1A1A1A1A101 /* RecordingActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1A1A1A1A1A1A1A1A1A1A110 /* RecordingActivityAttributes.swift */; };
@@ -88,6 +89,7 @@
 		F0F0F0F0F0F0F0F0F0F0F0E0 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Apps/PhoneRecorderApp/Assets.xcassets; sourceTree = SOURCE_ROOT; };
 		F0F0F0F0F0F0F0F0F0F0F0E1 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Apps/WatchRecorderApp/Assets.xcassets; sourceTree = SOURCE_ROOT; };
 		B2B2B2B2B2B2B2B2B2B2B202 /* AdaptiveLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdaptiveLayout.swift; sourceTree = "<group>"; };
+		C5C5C5C5C5C5C5C5C5C5C504 /* PeopleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeopleView.swift; sourceTree = "<group>"; };
 		B2B2B2B2B2B2B2B2B2B2B204 /* UIFixtures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UIFixtures.swift; sourceTree = "<group>"; };
 		F0F0F0F0F0F0F0F0F0F0F0E4 /* RecordingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingsView.swift; sourceTree = "<group>"; };
 		A1A1A1A1A1A1A1A1A1A1A110 /* RecordingActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingActivityAttributes.swift; sourceTree = "<group>"; };
@@ -161,6 +163,7 @@
 				F0F0F0F0F0F0F0F0F0F0F041 /* ContentView.swift */,
 				B2B2B2B2B2B2B2B2B2B2B202 /* AdaptiveLayout.swift */,
 				F0F0F0F0F0F0F0F0F0F0F0E4 /* RecordingsView.swift */,
+				C5C5C5C5C5C5C5C5C5C5C504 /* PeopleView.swift */,
 				B2B2B2B2B2B2B2B2B2B2B204 /* UIFixtures.swift */,
 				A1A1A1A1A1A1A1A1A1A1A112 /* LiveRecordingStatus.swift */,
 				A1A1A1A1A1A1A1A1A1A1A115 /* BackgroundKeepAlive.swift */,
@@ -377,6 +380,7 @@
 				F0F0F0F0F0F0F0F0F0F0F031 /* ContentView.swift in Sources */,
 				B2B2B2B2B2B2B2B2B2B2B201 /* AdaptiveLayout.swift in Sources */,
 				F0F0F0F0F0F0F0F0F0F0F0E5 /* RecordingsView.swift in Sources */,
+				C5C5C5C5C5C5C5C5C5C5C503 /* PeopleView.swift in Sources */,
 				B2B2B2B2B2B2B2B2B2B2B203 /* UIFixtures.swift in Sources */,
 				A1A1A1A1A1A1A1A1A1A1A101 /* RecordingActivityAttributes.swift in Sources */,
 				A1A1A1A1A1A1A1A1A1A1A104 /* LiveRecordingStatus.swift in Sources */,

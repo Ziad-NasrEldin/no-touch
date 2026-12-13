@@ -32,7 +32,7 @@ final class ArchiveDatabase {
     private(set) var schemaVersion = 0
 
     /// Bump whenever the schema changes; migrations run in order, additively.
-    static let currentSchemaVersion = 2
+    static let currentSchemaVersion = 3
 
     init(fileURL: URL) {
         self.fileURL = fileURL
@@ -221,6 +221,23 @@ final class ArchiveDatabase {
                 for statement in ArchiveSchema.version2 {
                     try execute(statement)
                 }
+            }
+            if version < 3 {
+                try execute("CREATE TABLE voice_profiles (id TEXT PRIMARY KEY, profile TEXT NOT NULL)")
+                try execute("""
+                    CREATE TABLE voices (chunk TEXT, speaker INTEGER, vector TEXT, person TEXT,
+                        score INTEGER, manual INTEGER DEFAULT 0, rejected TEXT,
+                        PRIMARY KEY(chunk, speaker))
+                    """)
+                try execute("CREATE INDEX segments_voice ON segments(chunk_id, speaker_id)")
+                try execute("""
+                    CREATE TRIGGER forget_voice AFTER DELETE ON segments
+                    WHEN OLD.speaker_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM segments WHERE chunk_id=OLD.chunk_id AND speaker_id=OLD.speaker_id)
+                    BEGIN
+                        DELETE FROM voices WHERE chunk=OLD.chunk_id AND speaker=OLD.speaker_id;
+                    END
+                    """)
             }
             try execute("PRAGMA user_version = \(ArchiveDatabase.currentSchemaVersion)")
         }

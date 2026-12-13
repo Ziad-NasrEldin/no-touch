@@ -30,6 +30,7 @@ public struct EngineTranscriptSegment: Sendable, Equatable {
     public var words: [EngineWord]?
     /// Diarized speaker label (0-based) within this audio, if known.
     public var speakerID: Int?
+    public var speakerEmbedding: [Float]?
 
     public init(
         start: TimeInterval,
