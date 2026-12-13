@@ -53,6 +53,15 @@ final class ArchiveDatabase {
             try execute("PRAGMA foreign_keys = ON")
             try execute("PRAGMA busy_timeout = 5000")
             try execute("PRAGMA synchronous = NORMAL")
+            // Scan legacy text with exactly the same Unicode rules as ingestion.
+            guard sqlite3_create_function_v2(handle, "visible_text", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+                nil, { context, _, args in
+                    guard let bytes = sqlite3_value_text(args?[0]) else {
+                        sqlite3_result_int(context, 0)
+                        return
+                    }
+                    sqlite3_result_int(context, TranscriptSegment.hasVisibleText(String(cString: bytes)) ? 1 : 0)
+                }, nil, nil, nil) == SQLITE_OK else { throw RecorderError.storageFailure }
             try migrate()
         } catch {
             sqlite3_close_v2(handle)

@@ -7,9 +7,6 @@ public struct SpeechAdapterConfiguration: Sendable {
     public var maxAudioSeconds: TimeInterval
     /// Engine PCM input rate; Whisper requires 16 kHz.
     public var targetSampleRate: Int
-    /// Keep engine segments with empty text (VAD-only engines emit them as
-    /// speech-activity evidence). Real engines rarely produce empty text.
-    public var emitEmptySegments: Bool
     /// Skip chunks that contain no audible speech before acquiring
     /// `ModelExecutionGate` or loading WhisperKit.
     public var skipSilentChunks: Bool
@@ -21,14 +18,12 @@ public struct SpeechAdapterConfiguration: Sendable {
     public init(
         maxAudioSeconds: TimeInterval = 300,
         targetSampleRate: Int = 16_000,
-        emitEmptySegments: Bool = true,
         skipSilentChunks: Bool = true,
         minimumSpeechSeconds: TimeInterval = 0.5,
         silentPeakWindowRMSThreshold: Float = 0.003
     ) {
         self.maxAudioSeconds = maxAudioSeconds
         self.targetSampleRate = targetSampleRate
-        self.emitEmptySegments = emitEmptySegments
         self.skipSilentChunks = skipSilentChunks
         self.minimumSpeechSeconds = minimumSpeechSeconds
         self.silentPeakWindowRMSThreshold = silentPeakWindowRMSThreshold
@@ -304,11 +299,7 @@ public actor SpeechTranscriptionAdapter: SpeechTranscriptionAdapterProtocol, Eng
 
         for engineSegment in result.segments {
             let trimmedText = engineSegment.text
-            if !configuration.emitEmptySegments,
-               trimmedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-                continue
-            }
+            guard TranscriptSegment.hasVisibleText(trimmedText) else { continue }
 
             let start = max(0, engineSegment.start)
             let end = min(max(start, engineSegment.end), audioDuration)

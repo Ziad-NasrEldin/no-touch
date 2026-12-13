@@ -34,6 +34,21 @@ public struct TranscriptSegment: Codable, Sendable, Equatable, Identifiable {
     public var endTime: TimeInterval
     public var wallStartTime: Date?
     public var text: String
+
+    /// Test for a visible base character without stripping direction or join
+    /// controls from valid Arabic, mixed-script text or emoji.
+    public static func hasVisibleText(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            let properties = scalar.properties
+            guard !properties.isWhitespace, !properties.isDefaultIgnorableCodePoint else { return false }
+            switch properties.generalCategory {
+            case .control, .format, .nonspacingMark, .enclosingMark: return false
+            default: return true
+            }
+        }
+    }
+
+    public var hasVisibleText: Bool { Self.hasVisibleText(text) }
     public var languageSpans: [LanguageSpan]
     public var confidence: Double?
     /// Diarized speaker label within the source chunk (0-based), nil when

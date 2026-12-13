@@ -137,7 +137,7 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
                 }
                 for segment in result.segments {
                     let text = Self.stripSpecialTokens(segment.text)
-                    guard !text.isEmpty else { continue }
+                    guard TranscriptSegment.hasVisibleText(text) else { continue }
                     let words = segment.words?.map {
                         EngineWord(
                             text: $0.word,
@@ -228,6 +228,20 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
                 )
             }
             guard !turns.isEmpty else { return .noTurns }
+            // Whisper can end immediately after the initial timestamp. Retry
+            // once at the first detected speech onset, retaining the context
+            // of subsequent turns and the original clip clock. If still empty,
+            // the per-turn recovery below gets its usual independent pass.
+            if segments.isEmpty, let onset = turns.map(\.start).min() {
+                let start = Int((onset - mediaTimeOffset) * 16_000)
+                if start > 0, start < samples.count {
+                    try Task.checkCancellation()
+                    if let retry = try? await decode(Array(samples[start...]), sampleRate: 16_000,
+                                                    mediaTimeOffset: mediaTimeOffset + Double(start) / 16_000) {
+                        segments = retry.segments
+                    }
+                }
+            }
             segments = Self.splitBySpeaker(segments, turns: turns)
             // A mixed-language window can omit an entire reply. SpeakerKit
             // independently heard it, so give that span its own language
@@ -365,7 +379,7 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
             for (index, run) in runs.enumerated() {
                 let text = String(segment.text[boundaries[index]..<boundaries[index + 1]])
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty, let first = run.words.first, let last = run.words.last else { continue }
+                guard TranscriptSegment.hasVisibleText(text), let first = run.words.first, let last = run.words.last else { continue }
                 output.append(EngineTranscriptSegment(
                     start: first.start,
                     end: last.end,

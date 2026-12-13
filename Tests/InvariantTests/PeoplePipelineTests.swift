@@ -4,7 +4,7 @@ import AVFoundation
 import CryptoKit
 @testable import PhoneAI
 import PhoneIntegration
-import PhoneStorage
+@testable import PhoneStorage
 import RecorderContracts
 import AudioCapture
 
@@ -38,6 +38,22 @@ final class PeoplePipelineTests: XCTestCase {
             receiveService: PhoneReceiveService(archiveStore: store), store: store, transcriber: speech,
             intelligence: try PhoneAI.makeTextAdapter(modelsRoot: root), allowsTextModel: { await policy.active }
         )
+        if let path = ProcessInfo.processInfo.environment["PEOPLE_AUDIO"] {
+            let url = URL(filePath: path)
+            let data = try Data(contentsOf: url)
+            let duration = try AudioChunkDecoder.decode(fileAt: url).duration
+            var clip = makeMetadata(sessionID: UUID(), sequence: 0, data: data, wallStartedAt: Date())
+            clip.integrity.duration = duration
+            clip.integrity.monotonicEndSeconds = duration
+            clip.integrity.wallEndedAt = clip.integrity.wallStartedAt.addingTimeInterval(duration)
+            _ = try await coordinator.ingestChunk(data: data, metadata: clip)
+            try await store.enqueueAnalysisJob(AnalysisJob(kind: .transcription, chunkID: clip.id))
+            _ = await coordinator.processAnalysisQueue(isManual: true)
+            let rows = try await store.transcriptSegments(sessionID: clip.sessionID)
+            let speakers = Set(rows.compactMap(\.speakerID)).count
+            print("Input transcript (\(speakers) speakers):", rows.map(\.text).joined(separator: " "))
+            check(!rows.isEmpty && rows.allSatisfy(\.hasVisibleText) && speakers > 0, "input audio text and speakers")
+        }
         let a = try render(first, in: folder)
         let b = try render(second, in: folder)
         let c = try render(third, in: folder)
@@ -121,6 +137,45 @@ final class PeoplePipelineTests: XCTestCase {
                   Set(numbers.values).count == Set(clips.flatMap { $0.1.map(\.voice) }).count, "\(name) UI text and identities")
         }
 
+        let enrolled = try XCTUnwrap(legacy.first)
+        let before = try await store.voiceProfiles()
+        try await store.enqueueRetranscription(chunkIDs: [enrolled.chunkID])
+        _ = await coordinator.processAnalysisQueue(isManual: true)
+        let refreshed = try await store.transcriptSegments(sessionID: enrolled.sessionID)
+        let matchesAfter = try await store.voiceMatches(chunks: [enrolled.chunkID])
+        let after = try await store.voiceProfiles()
+        check(!refreshed.isEmpty && Set(refreshed.map(\.id)).isDisjoint(with: legacy.map(\.id)) &&
+              before.count == 2 && before.allSatisfy { person in
+            matchesAfter.values.contains { $0.person == person.id && !$0.suggested } &&
+            after.contains { updated in
+                updated.id == person.id && updated.name == person.name &&
+                updated.samples.contains { sample in
+                    sample.source == .userLabeled && sample.key.chunk == enrolled.chunkID &&
+                    person.samples.contains { $0.key == sample.key && $0.vector == sample.vector }
+                }
+            }
+        }, "re-transcribe preserves labeled samples and names")
+
+        let broken = makeMetadata(sessionID: UUID(), sequence: 0, data: a.0, wallStartedAt: Date())
+        _ = try await coordinator.ingestChunk(data: a.0, metadata: broken)
+        let stale = TranscriptSegment(chunkID: broken.id, sessionID: broken.sessionID, startTime: 0,
+                                      endTime: 17, text: "legacy", speakerID: 99, speakerEmbedding: [1, 0])
+        try await store.upsertTranscriptSegments([stale])
+        // Simulate a pre-fix database without bypassing the new write guard in production.
+        let db = ArchiveDatabase(fileURL: store.archiveDirectory.appending(path: "archive.sqlite3"))
+        try db.open()
+        defer { db.close() }
+        try db.execute("UPDATE segments SET text=? WHERE id=?", [.text(" \u{200F}\u{200B}"), .uuid(stale.id)])
+        let hidden = try await store.transcriptSegments(sessionID: broken.sessionID)
+        let status = try await store.voiceScanStatus()
+        check(hidden.isEmpty && status == .done(scanned: 1, skipped: 0, retryable: 1), "blank vector clip eligible")
+        try await store.beginVoiceScan(expectedCount: 1)
+        _ = await coordinator.processAnalysisQueue(isManual: true)
+        let repaired = try await store.transcriptSegments(sessionID: broken.sessionID)
+        check(!repaired.isEmpty && repaired.allSatisfy { $0.hasVisibleText && $0.speakerID != nil && $0.speakerID != 99 }
+              && tokens(repaired.map(\.text).joined(separator: " ")) == tokens(legacy.map(\.text).joined(separator: " ")),
+              "scan repairs blank vector clip")
+
         await policy.deactivate()
         let pending = makeMetadata(sessionID: UUID(), sequence: 0, data: a.0, wallStartedAt: Date())
         _ = try await coordinator.ingestChunk(data: a.0, metadata: pending)
@@ -168,6 +223,70 @@ final class PeoplePipelineTests: XCTestCase {
         check(remaining == nil && Set(fixed.compactMap(\.speakerID)).count == 2 &&
               fixed.map(\.text) == labeled.map(\.text) &&
               Set(fixed.map(\.id)).isDisjoint(with: original.map(\.id)), "later background retry replaces once with speakers")
+    }
+
+    func testReplacementRollbackAndEnrollment() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = SQLiteArchiveStore(directory: folder)
+        let receive = PhoneReceiveService(archiveStore: store)
+        let session = UUID()
+        let data = Data([1, 2, 3])
+        let clips = (0..<2).map { makeMetadata(sessionID: session, sequence: $0, data: data, wallStartedAt: Date()) }
+        for clip in clips { _ = try await receive.storeReceivedChunk(data: data, metadata: clip) }
+        let chunk = clips[0].id
+        func segment(_ id: Int?, _ text: String, _ vector: [Float]?) -> TranscriptSegment {
+            TranscriptSegment(chunkID: chunk, sessionID: session, startTime: 0, endTime: 1,
+                              text: text, speakerID: id, speakerEmbedding: vector)
+        }
+        let blanks = ["", " \n\t", "\u{200F}\u{200B}\u{200D}\u{FEFF}", "\u{061C}\u{2066}\u{FE0F}"]
+            .map { segment(4, $0, [1, 0]) }
+        try await store.upsertTranscriptSegments(blanks)
+        XCTAssertTrue(TranscriptPresentation.turns(blanks).isEmpty)
+        XCTAssertTrue(TranscriptPresentation.identities(blanks, matches: [:]).isEmpty)
+        let initial = try await store.voiceScanStatus()
+        XCTAssertEqual(initial, .ready(eligible: 2, missing: 0))
+        try await store.upsertTranscriptSegments([segment(0, "أهلًا Zoom", [1, 0]), segment(1, "موعد", [0, 1])])
+        try await store.labelVoice(VoiceKey(chunk, 0), as: .new("A"))
+        try await store.labelVoice(VoiceKey(chunk, 1), as: .new("B"))
+        let profiles = try await store.voiceProfiles()
+        let a = try XCTUnwrap(profiles.first { $0.name == "A" }?.id)
+        let b = try XCTUnwrap(profiles.first { $0.name == "B" }?.id)
+        try await store.labelVoice(VoiceKey(chunk, 1), as: .confirm(b))
+        let original = try await store.transcriptSegments(sessionID: session)
+        XCTAssertEqual(original.count, 2)
+        let emptyOnly = try await store.voiceScanStatus()
+        XCTAssertEqual(emptyOnly, .ready(eligible: 1, missing: 0))
+        try await store.upsertTranscriptSegments([segment(nil, "unlabeled", nil)])
+        let mixed = try await store.voiceScanStatus()
+        XCTAssertEqual(mixed, .ready(eligible: 2, missing: 0))
+        try await store.enqueueRetranscription(chunkIDs: clips.map(\.id))
+        try await store.enqueueRetranscription(chunkIDs: clips.map(\.id))
+        let queued = try await store.analysisJobs(state: .queued)
+        XCTAssertEqual(queued.count, 2)
+        var job = try XCTUnwrap(queued.first { $0.chunkID == chunk })
+        job.state = .running
+        try await store.updateAnalysisJob(job)
+        let oldRows = try await store.transcriptSegments(sessionID: session)
+        for invalid in [blanks, [segment(1, "invalid", nil)], [segment(nil, "invalid", [1, 0])]] {
+            do {
+                try await store.finishVoiceScan(job, segments: invalid)
+                XCTFail("Invalid replacement committed")
+            } catch is RecorderError {}
+            let unchanged = try await store.transcriptSegments(sessionID: session)
+            let matches = try await store.voiceMatches(chunks: [chunk])
+            XCTAssertEqual(unchanged, oldRows)
+            XCTAssertEqual(matches[VoiceKey(chunk, 0)]?.person, a)
+            XCTAssertEqual(matches[VoiceKey(chunk, 1)]?.person, b)
+        }
+        try await store.finishVoiceScan(job, segments: [segment(0, "B", [0, 1]), segment(1, "A", [1, 0])])
+        try await store.revisitVoices()
+        let matches = try await store.voiceMatches(chunks: [chunk])
+        XCTAssertEqual(matches[VoiceKey(chunk, 1)]?.person, a)
+        XCTAssertEqual(matches[VoiceKey(chunk, 0)]?.person, b)
+        let people = try await store.voiceProfiles()
+        XCTAssertEqual(people.first { $0.id == a }?.samples.first?.source, .userLabeled)
+        XCTAssertEqual(people.first { $0.id == b }?.samples.first?.source, .userConfirmed)
     }
 
     // Alignment can omit words. The decoder text remains authoritative.

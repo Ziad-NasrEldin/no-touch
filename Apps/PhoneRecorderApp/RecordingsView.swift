@@ -1449,6 +1449,9 @@ private struct RecordingDetailView: View {
     @ObservedObject var model: PhoneRecorderModel
     @ObservedObject var player: ChunkPlayer
 
+    @State private var submitting = false
+    @State private var requestError: String?
+
     private var item: RecordingItem {
         library.recording(id: recordingID) ?? fallbackItem
     }
@@ -1476,6 +1479,36 @@ private struct RecordingDetailView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                }
+                let pending = submitting || !model.replacingChunks.isDisjoint(with: item.chunkIDs)
+                Button {
+                    submitting = true
+                    requestError = nil
+                    Task {
+                        defer { submitting = false }
+                        do {
+                            guard let coordinator = model.coordinator else { throw RecorderError.storageFailure }
+                            try await coordinator.retranscribe(chunkIDs: item.chunkIDs)
+                            await model.refresh()
+                        } catch {
+                            requestError = "Couldn’t queue this recording. Check that the audio is still available."
+                        }
+                    }
+                } label: {
+                    Label(pending ? "Re-transcription queued" : "Re-transcribe", systemImage: "arrow.clockwise")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .disabled(pending || !model.speakerModelsReady || model.speechReadiness != .ready)
+                if let requestError {
+                    Text(requestError).font(.footnote).foregroundStyle(.red)
+                } else if !pending && !model.failedReplacements.isDisjoint(with: item.chunkIDs) {
+                    Text("Some clips couldn’t be re-transcribed. Their previous transcripts are unchanged.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else if !model.speakerModelsReady || model.speechReadiness != .ready {
+                    Text("Install speech and speaker models in Status to re-transcribe.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             } header: { Text("Summary") }
 
@@ -1582,14 +1615,15 @@ struct TranscriptSection: View {
     static let palette: [Color] = [.blue, .orange, .green, .pink, .teal, .indigo, .brown]
 
     var body: some View {
+        let turns = TranscriptPresentation.turns(segments)
         let numbers = TranscriptPresentation.identities(segments, matches: matches)
         let speakerCount = Set(numbers.values).count
         Section {
             if let failure = voices.failure { Text(failure).foregroundStyle(.red) }
-            if segments.isEmpty {
+            if turns.isEmpty {
                 Text("Not transcribed yet.").foregroundStyle(.secondary)
             } else {
-                ForEach(TranscriptPresentation.turns(segments)) { turn in
+                ForEach(turns) { turn in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             if let key = turn.key, let index = numbers[key] {
@@ -1621,7 +1655,7 @@ struct TranscriptSection: View {
         } header: {
             Text(speakerCount > 1 ? "Transcript · \(speakerCount) speakers" : "Transcript")
         }
-        .task(id: chunks) {
+        .task(id: segments.map(\.id)) {
             await voices.refresh()
             matches = await voices.matches(chunks)
         }

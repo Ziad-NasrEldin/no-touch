@@ -2,6 +2,7 @@ import Foundation
 
 public enum AnalysisJobKind: String, Codable, Sendable {
     case transcription
+    case retranscription
     case voiceScan
     case intelligence
 }
@@ -19,6 +20,7 @@ public enum AnalysisJobState: String, Codable, Sendable {
 public struct AnalysisJob: Codable, Sendable, Equatable, Identifiable {
     // Persist the retry phase across crashes without changing the jobs schema.
     public static let speakerRetry = "speaker_retry"
+    public var isReplacement: Bool { kind == .voiceScan || kind == .retranscription || needsSpeakers }
     public var needsSpeakers: Bool { kind != .intelligence && lastError == Self.speakerRetry }
 
     public var id: UUID

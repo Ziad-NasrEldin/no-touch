@@ -81,7 +81,7 @@ public actor AnalysisJobRunner {
         do {
             try Task.checkCancellation()
             switch job.kind {
-            case .transcription, .voiceScan:
+            case .transcription, .retranscription, .voiceScan:
                 if try await executeTranscription(job: &job) { return job }
             case .intelligence:
                 try await executeIntelligence(job: &job)
@@ -160,7 +160,7 @@ public actor AnalysisJobRunner {
         let engine = dependencies.transcriber as? EngineBackedAdapter
         job.modelVersion = engine?.engineModelVersion
         let archive = dependencies.archive as? VoiceScanArchive
-        if job.kind == .voiceScan || job.needsSpeakers {
+        if job.isReplacement {
             guard let archive else { throw RecorderError.storageFailure }
             if retry {
                 job.lastError = AnalysisJob.speakerRetry

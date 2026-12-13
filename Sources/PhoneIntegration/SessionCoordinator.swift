@@ -347,7 +347,7 @@ public actor SessionCoordinator {
     /// a job that keeps failing stops after `maxAutomaticAttempts`.
     public func retryTransientFailures() async {
         guard let failed = try? await store.analysisJobs(state: .failed) else { return }
-        for job in failed where job.kind != .voiceScan && job.attemptCount < Self.maxAutomaticAttempts {
+        for job in failed where !job.isReplacement && job.attemptCount < Self.maxAutomaticAttempts {
             var revived = job
             revived.state = .queued
             revived.updatedAt = Date()
@@ -534,6 +534,13 @@ public actor SessionCoordinator {
                     }
                     scanBatchTotal = nil
                     job = try await runner.runNextQueuedJob(kind: .transcription)
+                } else if let request = try await store.nextAnalysisJob(kind: .retranscription) {
+                    guard !request.needsSpeakers || request.updatedAt < retryBefore,
+                          await speakerModelsInstalled() else { break }
+                    let current = summary.transcriptionJobs + 1
+                    let remaining = await queuedJobCount(kind: .retranscription)
+                    activity.setPhase(.transcribing(current: current, total: current + max(0, remaining - 1)))
+                    job = try await runner.runNextQueuedJob(kind: .retranscription)
                 } else {
                     guard scanBatchTotal != nil || summary.transcriptionJobs == 0,
                           let scan = try await store.nextAnalysisJob(kind: .voiceScan),
@@ -913,7 +920,7 @@ public actor SessionCoordinator {
             }
             // Cancelled jobs are not verdicts — a BG expiration or app kill
             // put them there. Requeue so the work isn't orphaned.
-            for job in try await store.analysisJobs(state: .cancelled) where job.kind != .voiceScan && !job.needsSpeakers {
+            for job in try await store.analysisJobs(state: .cancelled) where !job.isReplacement {
                 let targetAlive: Bool
                 if let chunkID = job.chunkID {
                     // Playable file = still-live chunk (tombstoned and
@@ -952,6 +959,12 @@ public actor SessionCoordinator {
         }
         if triggerDrain && requeued > 0 { scheduleDrain() }
         return requeued
+    }
+
+    public func retranscribe(chunkIDs: [UUID]) async throws {
+        guard await speakerModelsInstalled() else { throw RecorderError.modelNotReady }
+        try await store.enqueueRetranscription(chunkIDs: chunkIDs)
+        scheduleDrain()
     }
 
     public func startVoiceScan(expectedCount: Int) async throws {

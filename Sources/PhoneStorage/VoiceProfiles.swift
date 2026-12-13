@@ -186,7 +186,9 @@ extension SQLiteArchiveStore {
         for row in rows where !row.manual {
             guard let vector = row.vector else { continue }
             for person in people where person.id != row.rejected && !used.contains(person.id) {
-                let score = person.samples.lazy.filter { $0.key.chunk != chunk }
+                // Cluster numbers can change on a new decode. Compare against
+                // explicit enrollment from this clip, never its own auto-match.
+                let score = person.samples.lazy.filter { $0.key.chunk != chunk || $0.source != .auto }
                     .map { VoiceMatch.similarity(vector, $0.vector) }.max() ?? 0
                 if score >= Double(VoiceMatch.floor) { candidates.append((row.key, person.id, score, vector)) }
             }
@@ -201,13 +203,14 @@ extension SQLiteArchiveStore {
             used.insert(id)
             try database.execute("UPDATE voices SET person=?,score=? WHERE chunk=? AND speaker=?",
                                  [.uuid(id), .int(Int64(score))] + key.bindings)
-            if score >= Double(VoiceMatch.automatic) {
+            if score >= Double(VoiceMatch.automatic),
+               !people.contains(where: { $0.id == id && $0.samples.contains { $0.key.chunk == chunk && $0.source != .auto } }) {
                 learned[id] = .init(key: key, source: .auto, vector: vector)
             }
         }
         for var person in people {
             let previous = person.samples.first { $0.key.chunk == chunk && $0.source == .auto }
-            guard previous?.key != learned[person.id]?.key else { continue }
+            guard previous?.key != learned[person.id]?.key || previous?.vector != learned[person.id]?.vector else { continue }
             person.samples.removeAll { $0.key.chunk == chunk && $0.source == .auto }
             if let sample = learned[person.id] { person.learn(sample) }
             try save(person)

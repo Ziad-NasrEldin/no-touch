@@ -53,6 +53,8 @@ final class PhoneRecorderModel: ObservableObject {
     @Published var queuedJobs = 0
     /// Clips still waiting for (or in) transcription.
     @Published var pendingTranscriptions = 0
+    @Published private(set) var failedReplacements = Set<UUID>()
+    @Published private(set) var replacingChunks = Set<UUID>()
     /// Conversations still waiting for (or in) a title and summary.
     @Published var pendingSummaries = 0
     @Published var failedJobs = 0
@@ -318,8 +320,10 @@ final class PhoneRecorderModel: ObservableObject {
         if scanInProgress || queued.contains(where: { $0.kind == .voiceScan }) { await refreshScan() }
         let running = (try? await store.analysisJobs(state: .running)) ?? []
         let pending = queued + running
-        pendingTranscriptions = pending.filter { $0.kind == .transcription }.count
+        pendingTranscriptions = pending.filter { $0.kind == .transcription || $0.kind == .retranscription }.count
+        replacingChunks = Set(pending.filter(\.isReplacement).compactMap(\.chunkID))
         pendingSummaries = pending.filter { $0.kind == .intelligence }.count
+        failedReplacements = Set(failed.filter { $0.kind == .retranscription }.compactMap(\.chunkID))
         failedJobs = failed.count
         recentJobError = failed.sorted { $0.updatedAt > $1.updatedAt }.first?.lastError.map(FriendlyError.from(raw:))
 

@@ -12,7 +12,7 @@ public enum TranscriptPresentation {
     public static func turns(_ segments: [TranscriptSegment]) -> [Turn] {
         var out: [Turn] = []
         var lastKey: String?
-        for seg in segments {
+        for seg in segments where seg.hasVisibleText {
             let key = "\(seg.chunkID)-\(seg.speakerID.map(String.init) ?? "?")"
             if key == lastKey, !out.isEmpty {
                 out[out.count - 1].text += " " + seg.text
@@ -28,7 +28,7 @@ public enum TranscriptPresentation {
         var result = [VoiceKey: Int]()
         var known = [UUID: Int]()
         var next = 0
-        for segment in segments {
+        for segment in segments where segment.hasVisibleText {
             guard let speaker = segment.speakerID else { continue }
             let key = VoiceKey(segment.chunkID, speaker)
             guard result[key] == nil else { continue }
