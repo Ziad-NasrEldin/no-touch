@@ -10,6 +10,9 @@ struct RecordView: View {
     @ObservedObject var model: PhoneRecorderModel
     @ObservedObject var live: LiveRecordingStatus
     @Environment(\.openURL) private var openURL
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    private var isRegular: Bool { sizeClass == .regular }
 
     private var session: RecordingSession? { model.phoneSession }
     private var state: SessionState { session?.state ?? .idle }
@@ -26,7 +29,7 @@ struct RecordView: View {
                         Label("Microphone access is off", systemImage: "mic.slash.fill")
                             .font(.headline)
                             .foregroundStyle(.red)
-                        Text("No Touch needs the microphone to record on this iPhone. Turn on Microphone in Settings, then come back to start your day.")
+                        Text("No Touch needs the microphone to record on this \(DeviceNaming.current). Turn on Microphone in Settings, then come back to start your day.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         Button {
@@ -54,7 +57,9 @@ struct RecordView: View {
                 statusHeader
                 controls
             } footer: {
-                Text("Records on this iPhone in 1-minute clips. They're transcribed and organized just like Apple Watch recordings. Recording continues while your iPhone is locked.")
+                Text(DeviceNaming.isPad
+                     ? "Records on this iPad in 1-minute clips, then transcribes and organizes them on device. Recording continues while your iPad is locked."
+                     : "Records on this iPhone in 1-minute clips. They're transcribed and organized just like Apple Watch recordings. Recording continues while your iPhone is locked.")
             }
 
             if let failure = session?.failureReason {
@@ -131,6 +136,7 @@ struct RecordView: View {
                 }
             }
         }
+        .readableContentWidth(680)
         .navigationTitle("Record")
         .refreshable {
             await model.refreshPhoneCaptureState()
@@ -143,22 +149,23 @@ struct RecordView: View {
     // MARK: - Subviews
 
     private var statusHeader: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: isRegular ? 20 : 14) {
             ZStack {
                 Circle()
                     .fill(stateColor.opacity(0.2))
-                    .frame(width: 48, height: 48)
+                    .frame(width: isRegular ? 72 : 48, height: isRegular ? 72 : 48)
                 Image(systemName: stateSymbol)
-                    .font(.title3)
+                    .font(isRegular ? .title : .title3)
                     .foregroundStyle(stateColor)
+                    .symbolEffect(.pulse, isActive: state == .recording)
             }
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: isRegular ? 5 : 3) {
                 Text(stateTitle)
-                    .font(.title3.weight(.semibold))
+                    .font((isRegular ? Font.title : .title3).weight(.semibold))
                     .foregroundStyle(stateColor)
                 Text(subtitleText)
-                    .font(.caption)
+                    .font(isRegular ? .subheadline : .caption)
                     .foregroundStyle(.secondary)
             }
 
@@ -166,12 +173,12 @@ struct RecordView: View {
 
             if state == .recording, let start = session?.startedAt {
                 Text(timerInterval: start...Date.distantFuture, countsDown: false)
-                    .font(.title3.weight(.semibold).monospacedDigit())
+                    .font((isRegular ? Font.largeTitle : .title3).weight(.semibold).monospacedDigit())
                     .multilineTextAlignment(.trailing)
-                    .frame(maxWidth: 96, alignment: .trailing)
+                    .frame(maxWidth: isRegular ? 180 : 96, alignment: .trailing)
             }
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, isRegular ? 14 : 6)
     }
 
     @ViewBuilder
@@ -187,12 +194,14 @@ struct RecordView: View {
                     }
                     Label("Start day", systemImage: "record.circle")
                         .font(.headline)
+                        .foregroundStyle(.white)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
+                .padding(.vertical, isRegular ? 12 : 6)
             }
             .buttonStyle(.borderedProminent)
             .tint(.green)
+            .keyboardShortcut("r", modifiers: [.command, .shift])
             .disabled(model.phoneCaptureBusy)
             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
 
@@ -204,20 +213,23 @@ struct RecordView: View {
                     Label("Pause", systemImage: "pause.fill")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, isRegular ? 12 : 6)
                 }
                 .buttonStyle(.bordered)
+                .keyboardShortcut("p", modifiers: [.command, .shift])
 
                 Button(role: .destructive) {
                     model.stopPhoneRecording()
                 } label: {
                     Label("Stop", systemImage: "stop.fill")
                         .font(.headline)
+                        .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, isRegular ? 12 : 6)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
+                .keyboardShortcut("s", modifiers: [.command, .shift])
             }
             .disabled(model.phoneCaptureBusy)
             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
@@ -229,11 +241,13 @@ struct RecordView: View {
                 } label: {
                     Label("Resume", systemImage: "play.fill")
                         .font(.headline)
+                        .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, isRegular ? 12 : 6)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
+                .keyboardShortcut("r", modifiers: [.command, .shift])
 
                 Button(role: .destructive) {
                     model.stopPhoneRecording()
@@ -241,9 +255,10 @@ struct RecordView: View {
                     Label("Stop", systemImage: "stop.fill")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, isRegular ? 12 : 6)
                 }
                 .buttonStyle(.bordered)
+                .keyboardShortcut("s", modifiers: [.command, .shift])
             }
             .disabled(model.phoneCaptureBusy)
             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
@@ -306,9 +321,9 @@ struct RecordView: View {
         case .microphoneDenied:
             return "Turn on Microphone access in Settings, then tap Resume or Start day."
         case .lowStorage:
-            return "Free up some storage on this iPhone, then tap Resume."
+            return "Free up some storage on this \(DeviceNaming.current), then tap Resume."
         case .lowBattery:
-            return "Charge your iPhone, then tap Resume."
+            return "Charge your \(DeviceNaming.current), then tap Resume."
         case .audioSessionInterrupted:
             return "A call, another app, or an alert used the microphone. Tap Resume to keep recording."
         case .unrecoverableTermination:

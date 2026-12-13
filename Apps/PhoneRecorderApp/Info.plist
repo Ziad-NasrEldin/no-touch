@@ -30,6 +30,8 @@
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Records audio throughout the day on your iPhone so your conversations can be transcribed and organized locally.</string>
+	<key>NSMicrophoneUsageDescription~ipad</key>
+	<string>Records audio throughout the day on your iPad so your conversations can be transcribed and organized locally.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIBackgroundModes</key>

@@ -114,8 +114,15 @@ final class RecordingsLibrary: ObservableObject {
         defer { isLoading = false }
         // Run SQLite reads + dictionary assembly off `@MainActor` so large
         // archives never stall the UI or trip main-thread watchdogs.
-        let loaded = await Self.buildDays(from: coordinator)
+        var loaded = await Self.buildDays(from: coordinator)
         guard !Task.isCancelled else { return }
+        #if DEBUG
+        if UIFixtures.isEnabled {
+            let realDayIDs = Set(loaded.map(\.id))
+            loaded += UIFixtures.cachedDays.filter { !realDayIDs.contains($0.id) }
+            loaded.sort { $0.id > $1.id }
+        }
+        #endif
         days = loaded
     }
 
@@ -428,7 +435,7 @@ final class ChunkPlayer: ObservableObject {
         guard generation == loadGeneration else { return }
 
         if isPhoneRecordingProvider?() == true {
-            fail("Pause recording on this iPhone to play audio.")
+            fail("Pause recording on this \(DeviceNaming.current) to play audio.")
             return
         }
 
@@ -477,7 +484,7 @@ final class ChunkPlayer: ObservableObject {
         guard state == .paused, let player else { return }
         errorMessage = nil
         if isPhoneRecordingProvider?() == true {
-            errorMessage = "Pause recording on this iPhone to play audio."
+            errorMessage = "Pause recording on this \(DeviceNaming.current) to play audio."
             return
         }
         do {
@@ -784,150 +791,280 @@ final class ChunkPlayer: ObservableObject {
 
 // MARK: - Views
 
+/// A recording or conversation the library can show in detail.
+enum LibraryRoute: Hashable {
+    case recording(UUID)
+    case conversation(UUID)
+}
+
 struct RecordingsView: View {
     @ObservedObject var model: PhoneRecorderModel
     @ObservedObject var live: LiveRecordingStatus
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @StateObject private var library = RecordingsLibrary()
     @StateObject private var player = ChunkPlayer()
+    /// Detail shown beside the list in the iPad split view.
+    @State private var selection: LibraryRoute?
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+
+    private var isRegular: Bool { sizeClass == .regular }
 
     var body: some View {
-        NavigationStack {
-            List {
-                if live.isLive {
-                    Section {
-                        LiveRecordingBanner(status: live)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
+        Group {
+            if isRegular {
+                // iPad / wide windows: list and detail side by side.
+                NavigationSplitView(columnVisibility: $columnVisibility) {
+                    List(selection: $selection) {
+                        libraryContent
+                    }
+                    .navigationTitle("Recordings")
+                    .refreshable { await reload() }
+                    .toolbar(removing: .sidebarToggle)
+                    .navigationSplitViewColumnWidth(min: 320, ideal: 380, max: 480)
+                } detail: {
+                    NavigationStack {
+                        detail(for: selection)
+                    }
+                    .id(selection)
+                }
+                .navigationSplitViewStyle(.balanced)
+            } else {
+                NavigationStack {
+                    List {
+                        libraryContent
+                    }
+                    .navigationTitle("Recordings")
+                    .refreshable { await reload() }
+                    .navigationDestination(for: LibraryRoute.self) { route in
+                        detail(for: route)
                     }
                 }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if player.state != .idle {
+                MiniPlayerBar(player: player, progress: player.progress, isFloating: isRegular)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: RecorderLiveNotifications.chunkDidArrive)) { _ in
+            if scenePhase == .active {
+                library.scheduleLoad(from: model.coordinator)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: RecorderLiveNotifications.analysisDidChange)) { _ in
+            if scenePhase == .active {
+                library.scheduleLoad(from: model.coordinator)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                library.scheduleLoad(from: model.coordinator, debounceMilliseconds: 0)
+            }
+        }
+        .onChange(of: model.isPhoneRecording) { _, recording in
+            if recording && player.state != .idle {
+                player.stop(clearError: true, deactivateSession: false)
+            }
+        }
+        .onChange(of: library.days.isEmpty) { _, _ in
+            selectFirstIfNeeded()
+        }
+        .onChange(of: sizeClass) { _, _ in
+            selectFirstIfNeeded()
+        }
+        .task {
+            player.isPhoneRecordingProvider = { [weak model] in model?.isPhoneRecording ?? false }
+            await reload()
+            selectFirstIfNeeded()
+        }
+    }
 
-                if let error = player.errorMessage {
-                    Section {
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.red)
-                            Text(error)
-                                .font(.footnote)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Button {
-                                player.clearError()
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("Dismiss playback error")
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
+    /// In the split view, open the newest item instead of an empty pane.
+    private func selectFirstIfNeeded() {
+        guard isRegular, selection == nil, let day = library.days.first else { return }
+        if let convo = day.conversations.first {
+            selection = .conversation(convo.id)
+        } else if let rec = day.recordings.first {
+            selection = .recording(rec.id)
+        }
+    }
 
-                if library.days.isEmpty {
-                    ContentUnavailableView {
-                        Label(library.isLoading ? "Loading…" : "No recordings yet",
-                              systemImage: "waveform")
-                    } description: {
-                        Text("Tap Start day on your Apple Watch or in the Record tab. Recordings appear here as clips are saved.")
-                    }
+    @ViewBuilder
+    private var libraryContent: some View {
+        if live.isLive {
+            Section {
+                LiveRecordingBanner(status: live)
+                    .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
+            }
+        }
+
+        if let error = player.errorMessage {
+            Section {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Button {
+                        player.clearError()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .hoverEffect(.highlight)
+                    .accessibilityLabel("Dismiss playback error")
                 }
+                .padding(.vertical, 2)
+            }
+        }
 
-                ForEach(library.days) { day in
-                    Section {
-                        ForEach(day.conversations) { convo in
-                            NavigationLink {
-                                ConversationDetailView(
-                                    conversationID: convo.id,
-                                    fallbackItem: convo,
-                                    library: library,
-                                    model: model,
-                                    player: player
-                                )
-                            } label: {
-                                ConversationRow(item: convo)
-                            }
-                        }
-                        ForEach(day.recordings) { rec in
-                            HStack(spacing: 12) {
-                                Button {
-                                    Task { await player.togglePlayPause(for: rec, coordinator: model.coordinator) }
-                                } label: {
-                                    Group {
-                                        if player.isLoading(rec.id) {
-                                            ProgressView()
-                                        } else {
-                                            Image(systemName: player.isPlaying(rec.id) ? "pause.circle.fill" : "play.circle.fill")
-                                                .font(.title2)
-                                                .foregroundStyle(.tint)
-                                        }
-                                    }
-                                    .frame(width: 40, height: 40)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel(player.isPlaying(rec.id) ? "Pause \(rec.displayTitle)" : "Play \(rec.displayTitle)")
+        if library.days.isEmpty {
+            ContentUnavailableView {
+                Label(library.isLoading ? "Loading…" : "No recordings yet",
+                      systemImage: "waveform")
+            } description: {
+                Text(DeviceNaming.isPad
+                     ? "Tap Start day in the Record tab. Recordings appear here as clips are saved."
+                     : "Tap Start day on your Apple Watch or in the Record tab. Recordings appear here as clips are saved.")
+            }
+            .listRowBackground(Color.clear)
+        }
 
-                                NavigationLink {
-                                    RecordingDetailView(
-                                        recordingID: rec.id,
-                                        fallbackItem: rec,
-                                        library: library,
-                                        model: model,
-                                        player: player
-                                    )
-                                } label: {
-                                    RecordingRowContent(
-                                        item: rec,
-                                        isActive: player.isActive(rec.id),
-                                        isPlaying: player.isPlaying(rec.id)
-                                    )
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    } header: {
-                        HStack {
-                            Text(Self.dayTitle(day.id))
-                            Spacer()
-                            Text("\(day.recordings.count) \(day.recordings.count == 1 ? "recording" : "recordings") · \(Self.duration(day.totalDuration))")
-                                .textCase(nil)
-                        }
+        ForEach(library.days) { day in
+            Section {
+                ForEach(day.conversations) { convo in
+                    conversationRow(convo)
+                }
+                ForEach(day.recordings) { rec in
+                    recordingRow(rec)
+                }
+            } header: {
+                HStack {
+                    Text(Self.dayTitle(day.id))
+                    Spacer()
+                    Text("\(day.recordings.count) \(day.recordings.count == 1 ? "recording" : "recordings") · \(Self.duration(day.totalDuration))")
+                        .textCase(nil)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func conversationRow(_ convo: ConversationItem) -> some View {
+        let route = LibraryRoute.conversation(convo.id)
+        Group {
+            if isRegular {
+                ConversationRow(item: convo, isSelected: selection == route)
+                    .tag(route)
+            } else {
+                NavigationLink(value: route) {
+                    ConversationRow(item: convo)
+                }
+            }
+        }
+        .contextMenu {
+            if !convo.chunkIDs.isEmpty {
+                Button {
+                    Task { await player.togglePlayPause(for: convo, coordinator: model.coordinator) }
+                } label: {
+                    if player.isPlaying(convo.id) {
+                        Label("Pause", systemImage: "pause")
+                    } else {
+                        Label("Play", systemImage: "play")
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                if player.state != .idle {
-                    MiniPlayerBar(player: player, progress: player.progress)
+        }
+    }
+
+    @ViewBuilder
+    private func recordingRow(_ rec: RecordingItem) -> some View {
+        let route = LibraryRoute.recording(rec.id)
+        HStack(spacing: 12) {
+            Button {
+                Task { await player.togglePlayPause(for: rec, coordinator: model.coordinator) }
+            } label: {
+                Group {
+                    if player.isLoading(rec.id) {
+                        ProgressView()
+                    } else {
+                        Image(systemName: player.isPlaying(rec.id) ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(isRegular && selection == route ? AnyShapeStyle(.white) : AnyShapeStyle(.tint))
+                    }
+                }
+                .frame(width: 40, height: 40)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .hoverEffect(.highlight)
+            .accessibilityLabel(player.isPlaying(rec.id) ? "Pause \(rec.displayTitle)" : "Play \(rec.displayTitle)")
+
+            if isRegular {
+                RecordingRowContent(
+                    item: rec,
+                    isActive: player.isActive(rec.id),
+                    isPlaying: player.isPlaying(rec.id),
+                    isSelected: selection == route
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                NavigationLink(value: route) {
+                    RecordingRowContent(
+                        item: rec,
+                        isActive: player.isActive(rec.id),
+                        isPlaying: player.isPlaying(rec.id)
+                    )
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: RecorderLiveNotifications.chunkDidArrive)) { _ in
-                if scenePhase == .active {
-                    library.scheduleLoad(from: model.coordinator)
+        }
+        .padding(.vertical, 2)
+        .tag(route)
+        .contextMenu {
+            Button {
+                Task { await player.togglePlayPause(for: rec, coordinator: model.coordinator) }
+            } label: {
+                if player.isPlaying(rec.id) {
+                    Label("Pause", systemImage: "pause")
+                } else {
+                    Label("Play", systemImage: "play")
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: RecorderLiveNotifications.analysisDidChange)) { _ in
-                if scenePhase == .active {
-                    library.scheduleLoad(from: model.coordinator)
-                }
+        }
+    }
+
+    @ViewBuilder
+    private func detail(for route: LibraryRoute?) -> some View {
+        switch route {
+        case .recording(let id):
+            if let item = library.recording(id: id) {
+                RecordingDetailView(recordingID: id, fallbackItem: item, library: library, model: model, player: player)
+            } else {
+                emptyDetail
             }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active {
-                    library.scheduleLoad(from: model.coordinator, debounceMilliseconds: 0)
-                }
+        case .conversation(let id):
+            if let item = library.conversation(id: id) {
+                ConversationDetailView(conversationID: id, fallbackItem: item, library: library, model: model, player: player)
+            } else {
+                emptyDetail
             }
-            .onChange(of: model.isPhoneRecording) { _, recording in
-                if recording && player.state != .idle {
-                    player.stop(clearError: true, deactivateSession: false)
-                }
-            }
-            .navigationTitle("Recordings")
-            .refreshable { await reload() }
-            .task {
-                player.isPhoneRecordingProvider = { [weak model] in model?.isPhoneRecording ?? false }
-                await reload()
-            }
+        case nil:
+            emptyDetail
+        }
+    }
+
+    private var emptyDetail: some View {
+        ContentUnavailableView {
+            Label(library.days.isEmpty ? "No recordings yet" : "Select a recording", systemImage: "waveform")
+        } description: {
+            Text(library.days.isEmpty
+                 ? "Start your day in the Record tab. Recordings and conversations appear here."
+                 : "Choose a conversation or recording to see its summary, audio, and transcript.")
         }
     }
 
@@ -940,7 +1077,10 @@ struct RecordingsView: View {
         let cal = Calendar.current
         if cal.isDateInToday(day) { return "Today" }
         if cal.isDateInYesterday(day) { return "Yesterday" }
-        return day.formatted(.dateTime.weekday(.wide).day().month(.wide).year())
+        if cal.isDate(day, equalTo: Date(), toGranularity: .year) {
+            return day.formatted(.dateTime.weekday(.wide).day().month(.wide))
+        }
+        return day.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).year())
     }
 
     @MainActor
@@ -982,61 +1122,92 @@ struct RecordingsView: View {
 private struct MiniPlayerBar: View {
     @ObservedObject var player: ChunkPlayer
     @ObservedObject var progress: PlaybackProgress
+    /// iPad: a floating, width-limited player card instead of a full-width bar.
+    var isFloating = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            Divider()
-            HStack(spacing: 12) {
-                Button {
-                    player.toggleCurrentPlayPause()
-                } label: {
-                    Group {
-                        if player.state == .loading {
-                            ProgressView()
-                        } else {
-                            Image(systemName: player.state == .playing ? "pause.fill" : "play.fill")
-                                .font(.title3)
-                        }
+        if isFloating {
+            controls
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .frame(maxWidth: 560)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(.separator.opacity(0.6), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.12), radius: 16, y: 6)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 12)
+                .frame(maxWidth: .infinity)
+        } else {
+            VStack(spacing: 0) {
+                Divider()
+                controls
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial)
+            }
+        }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 12) {
+            Button {
+                player.toggleCurrentPlayPause()
+            } label: {
+                Group {
+                    if player.state == .loading {
+                        ProgressView()
+                    } else {
+                        Image(systemName: player.state == .playing ? "pause.fill" : "play.fill")
+                            .font(.title3)
                     }
+                }
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .hoverEffect(.highlight)
+            .accessibilityLabel(player.state == .playing ? "Pause playback" : "Resume playback")
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(player.activeTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text("\(RecordingsView.clock(progress.currentTime)) / \(RecordingsView.clock(player.totalDuration))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    if player.clipCount > 1 {
+                        Text("· Clip \(player.currentClipIndex + 1)/\(player.clipCount)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Spacer()
+
+            if isFloating, player.totalDuration > 0 {
+                ProgressView(value: min(progress.currentTime, player.totalDuration), total: player.totalDuration)
+                    .frame(width: 140)
+                    .accessibilityHidden(true)
+            }
+
+            Button {
+                player.stop()
+            } label: {
+                Image(systemName: "stop.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
                     .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(player.state == .playing ? "Pause playback" : "Resume playback")
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(player.activeTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    HStack(spacing: 6) {
-                        Text("\(RecordingsView.clock(progress.currentTime)) / \(RecordingsView.clock(player.totalDuration))")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        if player.clipCount > 1 {
-                            Text("· Clip \(player.currentClipIndex + 1)/\(player.clipCount)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                Spacer()
-
-                Button {
-                    player.stop()
-                } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Stop playback")
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(.ultraThinMaterial)
+            .buttonStyle(.borderless)
+            .hoverEffect(.highlight)
+            .keyboardShortcut(".", modifiers: .command)
+            .accessibilityLabel("Stop playback")
         }
     }
 }
@@ -1045,6 +1216,7 @@ private struct RecordingRowContent: View {
     let item: RecordingItem
     let isActive: Bool
     let isPlaying: Bool
+    var isSelected = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -1058,7 +1230,8 @@ private struct RecordingRowContent: View {
                 if isPlaying {
                     Image(systemName: "waveform")
                         .font(.caption)
-                        .foregroundStyle(.tint)
+                        .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.tint))
+                        .symbolEffect(.variableColor.iterative, isActive: true)
                 } else if isActive {
                     Text("Paused")
                         .font(.caption2.weight(.semibold))
@@ -1069,17 +1242,24 @@ private struct RecordingRowContent: View {
                 .font(.subheadline)
                 .foregroundStyle(item.transcript == nil ? .tertiary : .secondary)
                 .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .naturalTextDirection(for: item.transcript ?? "")
         }
     }
 }
 
 private struct ConversationRow: View {
     let item: ConversationItem
+    /// Selected in the iPad split view (drawn on the accent highlight).
+    var isSelected = false
+
+    private var isProminent: Bool { isSelected }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Image(systemName: "bubble.left.and.bubble.right.fill").foregroundStyle(.purple)
+                Image(systemName: "bubble.left.and.bubble.right.fill")
+                    .foregroundStyle(isProminent ? AnyShapeStyle(.white) : AnyShapeStyle(.purple))
                 Text(item.displayTitle).font(.headline)
                 Spacer()
                 if let start = item.startedAt {
@@ -1091,10 +1271,12 @@ private struct ConversationRow: View {
                 Text(category)
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 8).padding(.vertical, 2)
-                    .background(.purple.opacity(0.15), in: Capsule())
+                    .background(isProminent ? AnyShapeStyle(.white.opacity(0.25)) : AnyShapeStyle(.purple.opacity(0.15)), in: Capsule())
             }
             Text(item.summary ?? item.transcript)
                 .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .naturalTextDirection(for: item.summary ?? item.transcript)
         }
         .padding(.vertical, 2)
     }
@@ -1206,6 +1388,7 @@ private struct AudioPlaybackSection: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.space, modifiers: [])
 
                 ShareRecordingButton(
                     title: shareTitle,
@@ -1221,6 +1404,7 @@ private struct AudioPlaybackSection: View {
                         Image(systemName: "gobackward.15")
                     }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.leftArrow, modifiers: .command)
                     .accessibilityLabel("Rewind 15 seconds")
 
                     Button {
@@ -1229,6 +1413,7 @@ private struct AudioPlaybackSection: View {
                         Image(systemName: "goforward.15")
                     }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.rightArrow, modifiers: .command)
                     .accessibilityLabel("Forward 15 seconds")
 
                     Button(role: .destructive) {
@@ -1322,6 +1507,7 @@ private struct RecordingDetailView: View {
 
             TranscriptSection(segments: item.segments, origin: item.startedAt)
         }
+        .readableContentWidth()
         .navigationTitle(item.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -1372,6 +1558,7 @@ private struct ConversationDetailView: View {
 
             TranscriptSection(segments: item.segments, origin: item.startedAt)
         }
+        .readableContentWidth()
         .navigationTitle(item.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -1439,7 +1626,10 @@ private struct TranscriptSection: View {
                                     .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                             }
                         }
-                        Text(turn.text).textSelection(.enabled)
+                        Text(turn.text)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .naturalTextDirection(for: turn.text)
                     }
                     .padding(.vertical, 2)
                 }

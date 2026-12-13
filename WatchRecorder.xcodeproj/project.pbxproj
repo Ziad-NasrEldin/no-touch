@@ -20,6 +20,8 @@
 		F0F0F0F0F0F0F0F0F0F0F056 /* WatchRecorderApp.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = F0F0F0F0F0F0F0F0F0F0F047 /* WatchRecorderApp.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		F0F0F0F0F0F0F0F0F0F0F0E2 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F0F0F0F0F0F0F0F0F0F0F0E0 /* Assets.xcassets */; };
 		F0F0F0F0F0F0F0F0F0F0F0E3 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F0F0F0F0F0F0F0F0F0F0F0E1 /* Assets.xcassets */; };
+		B2B2B2B2B2B2B2B2B2B2B201 /* AdaptiveLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2B2B2B2B2B2B2B2B2B2B202 /* AdaptiveLayout.swift */; };
+		B2B2B2B2B2B2B2B2B2B2B203 /* UIFixtures.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2B2B2B2B2B2B2B2B2B2B204 /* UIFixtures.swift */; };
 		F0F0F0F0F0F0F0F0F0F0F0E5 /* RecordingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0F0F0F0F0F0F0F0F0F0F0E4 /* RecordingsView.swift */; };
 		A1A1A1A1A1A1A1A1A1A1A101 /* RecordingActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1A1A1A1A1A1A1A1A1A1A110 /* RecordingActivityAttributes.swift */; };
 		A1A1A1A1A1A1A1A1A1A1A102 /* RecordingActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1A1A1A1A1A1A1A1A1A1A110 /* RecordingActivityAttributes.swift */; };
@@ -85,6 +87,8 @@
 		F0F0F0F0F0F0F0F0F0F0F047 /* WatchRecorderApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WatchRecorderApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F0F0F0F0F0F0F0F0F0F0F0E0 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Apps/PhoneRecorderApp/Assets.xcassets; sourceTree = SOURCE_ROOT; };
 		F0F0F0F0F0F0F0F0F0F0F0E1 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Apps/WatchRecorderApp/Assets.xcassets; sourceTree = SOURCE_ROOT; };
+		B2B2B2B2B2B2B2B2B2B2B202 /* AdaptiveLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdaptiveLayout.swift; sourceTree = "<group>"; };
+		B2B2B2B2B2B2B2B2B2B2B204 /* UIFixtures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UIFixtures.swift; sourceTree = "<group>"; };
 		F0F0F0F0F0F0F0F0F0F0F0E4 /* RecordingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingsView.swift; sourceTree = "<group>"; };
 		A1A1A1A1A1A1A1A1A1A1A110 /* RecordingActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingActivityAttributes.swift; sourceTree = "<group>"; };
 		A1A1A1A1A1A1A1A1A1A1A111 /* RecorderWidgetsBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecorderWidgetsBundle.swift; sourceTree = "<group>"; };
@@ -155,7 +159,9 @@
 			children = (
 				F0F0F0F0F0F0F0F0F0F0F040 /* PhoneRecorderApp.swift */,
 				F0F0F0F0F0F0F0F0F0F0F041 /* ContentView.swift */,
+				B2B2B2B2B2B2B2B2B2B2B202 /* AdaptiveLayout.swift */,
 				F0F0F0F0F0F0F0F0F0F0F0E4 /* RecordingsView.swift */,
+				B2B2B2B2B2B2B2B2B2B2B204 /* UIFixtures.swift */,
 				A1A1A1A1A1A1A1A1A1A1A112 /* LiveRecordingStatus.swift */,
 				A1A1A1A1A1A1A1A1A1A1A115 /* BackgroundKeepAlive.swift */,
 				A1A1A1A1A1A1A1A1A1A1A116 /* RecordView.swift */,
@@ -369,7 +375,9 @@
 			files = (
 				F0F0F0F0F0F0F0F0F0F0F030 /* PhoneRecorderApp.swift in Sources */,
 				F0F0F0F0F0F0F0F0F0F0F031 /* ContentView.swift in Sources */,
+				B2B2B2B2B2B2B2B2B2B2B201 /* AdaptiveLayout.swift in Sources */,
 				F0F0F0F0F0F0F0F0F0F0F0E5 /* RecordingsView.swift in Sources */,
+				B2B2B2B2B2B2B2B2B2B2B203 /* UIFixtures.swift in Sources */,
 				A1A1A1A1A1A1A1A1A1A1A101 /* RecordingActivityAttributes.swift in Sources */,
 				A1A1A1A1A1A1A1A1A1A1A104 /* LiveRecordingStatus.swift in Sources */,
 				A1A1A1A1A1A1A1A1A1A1A106 /* BackgroundKeepAlive.swift in Sources */,
@@ -521,7 +529,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Apps/PhoneRecorderApp/PhoneRecorderApp.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = 377QC32T9T;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/PhoneRecorderApp/Info.plist;
@@ -545,7 +553,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Apps/PhoneRecorderApp/PhoneRecorderApp.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = 377QC32T9T;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/PhoneRecorderApp/Info.plist;
@@ -568,7 +576,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = 377QC32T9T;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/WatchRecorderApp/Info.plist;
@@ -592,7 +600,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = 377QC32T9T;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/WatchRecorderApp/Info.plist;
@@ -615,7 +623,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = 377QC32T9T;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/RecorderWidgets/Info.plist;
@@ -639,7 +647,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 14;
+				CURRENT_PROJECT_VERSION = 15;
 				DEVELOPMENT_TEAM = 377QC32T9T;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/RecorderWidgets/Info.plist;

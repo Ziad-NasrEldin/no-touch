@@ -142,7 +142,7 @@ final class PhoneRecorderModel: ObservableObject {
             #if os(iOS)
             bgScheduler = nil
             #endif
-            lastError = "No Touch couldn't open its storage. Restart the app. If this keeps happening, make sure your iPhone has free space."
+            lastError = "No Touch couldn't open its storage. Restart the app. If this keeps happening, make sure your \(DeviceNaming.current) has free space."
         }
 
         let center = NotificationCenter.default
@@ -245,6 +245,12 @@ final class PhoneRecorderModel: ObservableObject {
     }
 
     func refresh() async {
+        #if DEBUG
+        if UIFixtures.isEnabled {
+            applyFixtureStatus()
+            return
+        }
+        #endif
         guard let coordinator else { return }
         let store = coordinator.archiveStore()
         applySpeechSnapshot(await coordinator.speechInstallSnapshot())
@@ -478,7 +484,7 @@ final class PhoneRecorderModel: ObservableObject {
         case .microphoneDenied:
             return "Microphone access is off. Turn it on in Settings > Privacy & Security > Microphone."
         case .lowStorage:
-            return "There isn't enough free storage on this iPhone to record. Free up some space and try again."
+            return "There isn't enough free storage on this \(DeviceNaming.current) to record. Free up some space and try again."
         case .notImplemented:
             return "Recording isn't supported on this device."
         case .storageFailure:
@@ -527,6 +533,19 @@ final class PhoneRecorderModel: ObservableObject {
             break
         }
     }
+
+    #if DEBUG
+    private func applyFixtureStatus() {
+        speechReadiness = .ready
+        textReadiness = .ready
+        sessionCount = 2
+        chunkCount = 67
+        groupCount = 3
+        queuedJobs = 1
+        failedJobs = 0
+        engineLabel = "Speech: WhisperKit (on-device) · Text: MLX (on-device)"
+    }
+    #endif
 
     static let storageUnavailableMessage = "No Touch couldn't open its storage. Restart the app and try again."
 
@@ -592,14 +611,7 @@ struct PhoneRecorderApp: App {
 
     var body: some Scene {
         WindowGroup {
-            TabView {
-                RecordingsView(model: model, live: model.live)
-                    .tabItem { Label("Recordings", systemImage: "waveform") }
-                NavigationStack { RecordView(model: model, live: model.live) }
-                    .tabItem { Label("Record", systemImage: "mic.fill") }
-                NavigationStack { ContentView(model: model) }
-                    .tabItem { Label("Status", systemImage: "gearshape") }
-            }
+            RootView(model: model, live: model.live)
         }
         .onChange(of: scenePhase) { _, phase in
             model.scenePhaseChanged(phase)

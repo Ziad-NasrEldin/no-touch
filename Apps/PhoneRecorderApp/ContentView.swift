@@ -5,12 +5,15 @@ import PhoneIntegration
 /// Pipeline status, model installation, and manual processing controls.
 struct ContentView: View {
     @ObservedObject var model: PhoneRecorderModel
+    @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
         List {
             Section {
                 VStack(alignment: .leading, spacing: 10) {
-                    HowItWorksStep(number: 1, text: "Your Apple Watch or iPhone records in short clips and saves them on this iPhone.")
+                    HowItWorksStep(number: 1, text: DeviceNaming.isPad
+                                   ? "This iPad records in short clips and saves them on device."
+                                   : "Your Apple Watch or iPhone records in short clips and saves them on this iPhone.")
                     HowItWorksStep(number: 2, text: "The speech model turns each clip into text.")
                     HowItWorksStep(number: 3, text: "The text model groups the text into conversations and adds a title, summary, and category.")
                     Text("Install both models once over Wi-Fi (about 1.7 GB), then tap Process now. After that, processing runs automatically. Everything stays on your device.")
@@ -49,13 +52,18 @@ struct ContentView: View {
             }
 
             Section("Library") {
-                LabeledContent("Recording sessions", value: "\(model.sessionCount)")
-                LabeledContent("Audio clips", value: "\(model.chunkCount)")
-                LabeledContent("Conversations", value: "\(model.groupCount)")
-                LabeledContent("Waiting to process", value: "\(model.queuedJobs)")
-                if model.failedJobs > 0 {
-                    LabeledContent("Couldn't process") {
-                        Text("\(model.failedJobs)").foregroundStyle(.orange)
+                if sizeClass == .regular {
+                    LibraryStatsGrid(model: model)
+                        .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
+                } else {
+                    LabeledContent("Recording sessions", value: "\(model.sessionCount)")
+                    LabeledContent("Audio clips", value: "\(model.chunkCount)")
+                    LabeledContent("Conversations", value: "\(model.groupCount)")
+                    LabeledContent("Waiting to process", value: "\(model.queuedJobs)")
+                    if model.failedJobs > 0 {
+                        LabeledContent("Couldn't process") {
+                            Text("\(model.failedJobs)").foregroundStyle(.orange)
+                        }
                     }
                 }
             }
@@ -167,9 +175,52 @@ struct ContentView: View {
                 }
             }
         }
+        .readableContentWidth()
         .navigationTitle("No Touch")
         .refreshable { await model.refresh() }
         .task { await model.refresh() }
+    }
+}
+
+/// iPad: library counts as a row of tiles instead of a long label list.
+private struct LibraryStatsGrid: View {
+    @ObservedObject var model: PhoneRecorderModel
+
+    private var tiles: [(String, Int, String, Color)] {
+        var items: [(String, Int, String, Color)] = [
+            ("Sessions", model.sessionCount, "calendar", .blue),
+            ("Audio clips", model.chunkCount, "waveform", .teal),
+            ("Conversations", model.groupCount, "bubble.left.and.bubble.right.fill", .purple),
+            ("Waiting", model.queuedJobs, "hourglass", .gray),
+        ]
+        if model.failedJobs > 0 {
+            items.append(("Couldn't process", model.failedJobs, "exclamationmark.triangle.fill", .orange))
+        }
+        return items
+    }
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 12)], spacing: 12) {
+            ForEach(tiles, id: \.0) { title, value, symbol, color in
+                VStack(alignment: .leading, spacing: 6) {
+                    Image(systemName: symbol)
+                        .font(.headline)
+                        .foregroundStyle(color)
+                        .frame(height: 22)
+                    Text("\(value)")
+                        .font(.title.weight(.semibold).monospacedDigit())
+                        .contentTransition(.numericText())
+                    Text(title)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .accessibilityElement(children: .combine)
+            }
+        }
     }
 }
 
@@ -780,9 +831,10 @@ struct ExportDataView: View {
                         .foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("The export is created on this iPhone. Nothing is uploaded unless you choose to share it.")
+                Text("The export is created on this \(DeviceNaming.current). Nothing is uploaded unless you choose to share it.")
             }
         }
+        .readableContentWidth()
         .navigationTitle("Export data")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $exporter.share) { share in

@@ -392,15 +392,18 @@ struct LiveRecordingBanner: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(status.isStale
-                         ? "No signal from \(status.source.deviceName)"
-                         : "\(title(session.state)) on \(status.source.deviceName)")
+                         ? "No signal from \(sourceName)"
+                         : "\(title(session.state)) on \(sourceName)")
                         .font(.subheadline.weight(.semibold))
-                    HStack(spacing: 4) {
-                        Text("\(status.clipCount) min saved")
+                    Group {
                         if let heard = status.lastHeardAt {
-                            Text(status.isStale
-                                 ? "· last heard \(heard, style: .relative) ago"
-                                 : "· updated \(heard, style: .relative) ago")
+                            if status.isStale {
+                                Text("\(status.clipCount) min saved · last heard \(heard, style: .relative) ago")
+                            } else {
+                                Text("\(status.clipCount) min saved · updated \(heard, style: .relative) ago")
+                            }
+                        } else {
+                            Text("\(status.clipCount) min saved")
                         }
                     }
                     .font(.caption).foregroundStyle(.secondary)
@@ -421,6 +424,11 @@ struct LiveRecordingBanner: View {
             .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
             .accessibilityElement(children: .combine)
         }
+    }
+
+    /// "iPad" when this device records locally on an iPad.
+    private var sourceName: String {
+        status.source == .phone ? DeviceNaming.current : status.source.deviceName
     }
 
     private var tint: Color {
