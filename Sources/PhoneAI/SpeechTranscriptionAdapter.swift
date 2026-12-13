@@ -132,6 +132,17 @@ public actor SpeechTranscriptionAdapter: SpeechTranscriptionAdapterProtocol, Eng
         }
         try Task.checkCancellation()
 
+        let status = result.diarization
+        if status != .completed && status != .unavailable {
+            diagnostics(DiagnosticsEvent(
+                subsystem: .ai, severity: .warning, name: "diarization.\(status.rawValue)",
+                payload: ["chunkID": chunk.id.uuidString]
+            ))
+        }
+        // If iOS deactivated us during Whisper, leave the job recoverable on
+        // foreground activation instead of committing an unlabeled success.
+        if status == .deferred { throw CancellationError() }
+
         let segments = map(
             result: result,
             chunk: chunk,
@@ -144,6 +155,8 @@ public actor SpeechTranscriptionAdapter: SpeechTranscriptionAdapterProtocol, Eng
                 "engine": engine.engineIdentifier,
                 "chunkID": chunk.id.uuidString,
                 "segments": "\(segments.count)",
+                "speakers": "\(Set(segments.compactMap(\.speakerID)).count)",
+                "diarization": status.rawValue,
                 "audioSeconds": String(format: "%.1f", decoded.duration),
             ]
         ))

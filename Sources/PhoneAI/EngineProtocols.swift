@@ -56,6 +56,10 @@ public struct EngineTranscriptionResult: Sendable, Equatable {
     /// base code, e.g. "ar", "en"). May be nil when the engine can't detect.
     public var detectedLanguage: String?
     public var segments: [EngineTranscriptSegment]
+    public enum Diarization: String, Sendable {
+        case unavailable, missingModels, deferred, loadFailed, inferenceFailed, recoveryFailed, noTurns, completed
+    }
+    public var diarization: Diarization = .unavailable
 
     public init(detectedLanguage: String?, segments: [EngineTranscriptSegment]) {
         self.detectedLanguage = detectedLanguage

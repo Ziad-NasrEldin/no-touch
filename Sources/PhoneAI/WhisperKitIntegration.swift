@@ -27,7 +27,6 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
     private var speechInstallDirectory: URL?
     #if canImport(SpeakerKit)
     private var speakerKit: SpeakerKit?
-    private var speakerModelUnavailable = false
     #endif
 
     public init(
@@ -73,9 +72,6 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
         pipe = try await WhisperKit(config)
         // Speaker models live next to the speech model install.
         speechInstallDirectory = directory
-        #if canImport(SpeakerKit)
-        speakerModelUnavailable = false
-        #endif
     }
 
     public func unload() async {
@@ -86,7 +82,6 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
         #if canImport(SpeakerKit)
         if let speakerKit { await speakerKit.unloadModels() }
         speakerKit = nil
-        speakerModelUnavailable = false
         #endif
     }
 
@@ -99,52 +94,71 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
         guard sampleRate == 16_000, !samples.isEmpty else {
             return EngineTranscriptionResult(detectedLanguage: nil, segments: [])
         }
+        var output = try await decode(samples, sampleRate: sampleRate, mediaTimeOffset: mediaTimeOffset)
+        output.diarization = await assignSpeakers(
+            to: &output.segments, samples: samples, mediaTimeOffset: mediaTimeOffset
+        )
+        try Task.checkCancellation()
+        return output
+    }
+
+    private func decode(
+        _ samples: [Float], sampleRate: Int, mediaTimeOffset: TimeInterval
+    ) async throws -> EngineTranscriptionResult {
         guard let pipe else {
             throw RecorderError.modelNotReady
         }
 
-        let options = DecodingOptions(
-            task: .transcribe,
-            language: nil,
-            detectLanguage: true,
-            wordTimestamps: true,
-            concurrentWorkerCount: 1,
-            chunkingStrategy: .vad
+        // WhisperKit's batched .vad path logs and discards failed windows.
+        // Decode them serially so the job can retry instead of persisting a
+        // partial success. Keep even a short final window on the clip clock.
+        let windows = try await VADAudioChunker(windowPadding: 0).chunkAll(
+            audioArray: samples, maxChunkLength: 30 * sampleRate, decodeOptions: nil
         )
-        let results = try await pipe.transcribe(audioArray: samples, decodeOptions: options)
-        try Task.checkCancellation()
-
         var engineSegments: [EngineTranscriptSegment] = []
-        var detected: String?
         var detectedCount: [String: Int] = [:]
-        for result in results {
-            if !result.language.isEmpty {
-                detectedCount[result.language, default: 0] += result.segments.count
-            }
-            for segment in result.segments {
-                let words = segment.words?.map {
-                    EngineWord(
-                        text: $0.word,
-                        start: TimeInterval($0.start) + mediaTimeOffset,
-                        end: TimeInterval($0.end) + mediaTimeOffset,
-                        probability: Double($0.probability)
-                    )
+        for window in windows {
+            try Task.checkCancellation()
+            let offset = mediaTimeOffset + Double(window.seekOffsetIndex) / Double(sampleRate)
+            let options = DecodingOptions(
+                task: .transcribe,
+                language: nil,
+                temperatureFallbackCount: 0,
+                detectLanguage: true,
+                wordTimestamps: true,
+                windowClipTime: min(1, Float(window.audioSamples.count) / Float(sampleRate * 2)),
+                concurrentWorkerCount: 1
+            )
+            let results = try await pipe.transcribe(audioArray: window.audioSamples, decodeOptions: options)
+            try Task.checkCancellation()
+            for result in results {
+                if !result.language.isEmpty {
+                    detectedCount[result.language, default: 0] += result.segments.count
                 }
-                engineSegments.append(EngineTranscriptSegment(
-                    start: TimeInterval(segment.start) + mediaTimeOffset,
-                    end: TimeInterval(segment.end) + mediaTimeOffset,
-                    text: Self.stripSpecialTokens(segment.text),
-                    averageLogProbability: Double(segment.avgLogprob),
-                    noSpeechProbability: Double(segment.noSpeechProb),
-                    words: words
-                ))
+                for segment in result.segments {
+                    let text = Self.stripSpecialTokens(segment.text)
+                    guard !text.isEmpty else { continue }
+                    let words = segment.words?.map {
+                        EngineWord(
+                            text: $0.word,
+                            start: TimeInterval($0.start) + offset,
+                            end: TimeInterval($0.end) + offset,
+                            probability: Double($0.probability)
+                        )
+                    }
+                    engineSegments.append(EngineTranscriptSegment(
+                        start: TimeInterval(segment.start) + offset,
+                        end: TimeInterval(segment.end) + offset,
+                        text: text,
+                        averageLogProbability: Double(segment.avgLogprob),
+                        noSpeechProbability: Double(segment.noSpeechProb),
+                        words: words
+                    ))
+                }
             }
         }
-        detected = detectedCount.max(by: { $0.value < $1.value })?.key
+        let detected = detectedCount.max(by: { $0.value < $1.value })?.key
         engineSegments.sort { $0.start < $1.start }
-        if !engineSegments.isEmpty {
-            await assignSpeakers(to: &engineSegments, samples: samples, mediaTimeOffset: mediaTimeOffset)
-        }
         return EngineTranscriptionResult(detectedLanguage: detected, segments: engineSegments)
     }
 
@@ -158,19 +172,12 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
         to segments: inout [EngineTranscriptSegment],
         samples: [Float],
         mediaTimeOffset: TimeInterval
-    ) async {
+    ) async -> EngineTranscriptionResult.Diarization {
         #if canImport(SpeakerKit)
-        guard !speakerModelUnavailable else { return }
-        // PyannoteConfig leaves CoreML compute units unrestricted (.all, which
-        // can dispatch GPU work) and adds ~200-400 MB of model residency. Skip
-        // diarization whenever GPU/foreground execution is disallowed.
-        guard await allowsSpeakerDiarization() else { return }
-        // Inference must stay strictly offline: speaker models come only from
-        // the user's install action. Checked every time (cheap) so models
-        // installed after this engine loaded are picked up.
         guard let speechDirectory = speechInstallDirectory,
               SpeakerModels.isInstalled(forSpeechInstall: speechDirectory)
-        else { return }
+        else { return .missingModels }
+        guard await allowsSpeakerDiarization() else { return .deferred }
         do {
             if speakerKit == nil {
                 speakerKit = try await SpeakerKit(PyannoteConfig(
@@ -184,8 +191,22 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
                     concurrentEmbedderWorkers: 1
                 ))
             }
-            guard let speakerKit else { return }
-            let result = try await speakerKit.diarize(audioArray: samples)
+            guard let speakerKit else { return .loadFailed }
+            var result = try await speakerKit.diarize(audioArray: samples)
+            // A change of language or pronunciation can fragment one voice.
+            // Only reconsider singleton clusters. Never collapse a two-person
+            // exchange or override the model with a prescribed speaker count.
+            let counts = result.segments.compactMap { $0.speaker.speakerId }
+                .reduce(into: [Int: Int]()) { $0[$1, default: 0] += 1 }
+            if counts.count > 2, counts.values.contains(1),
+               await allowsSpeakerDiarization() {
+                try Task.checkCancellation()
+                let options = PyannoteDiarizationOptions(clusterDistanceThreshold: 0.63)
+                if let alternative = try? await speakerKit.diarize(audioArray: samples, options: options),
+                   Self.onlyJoinsSimilarSingleton(result, alternative, counts: counts) {
+                    result = alternative
+                }
+            }
             let turns: [SpeakerTurn] = result.segments.compactMap { turn in
                 guard let id = turn.speaker.speakerId else { return nil }
                 return SpeakerTurn(
@@ -194,22 +215,72 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
                     end: TimeInterval(turn.endTime) + mediaTimeOffset
                 )
             }
-            guard !turns.isEmpty else { return }
+            guard !turns.isEmpty else { return .noTurns }
             segments = Self.splitBySpeaker(segments, turns: turns)
+            // A mixed-language window can omit an entire reply. SpeakerKit
+            // independently heard it, so give that span its own language
+            // detection pass. Never overwrite speech we already decoded.
+            var recoveryFailed = false
+            for turn in turns where turn.end - turn.start >= 1 {
+                guard !segments.contains(where: {
+                    min($0.end, turn.end) - max($0.start, turn.start) > 0.15
+                }) else { continue }
+                try Task.checkCancellation()
+                let start = max(0, Int((turn.start - mediaTimeOffset - 0.15) * 16_000))
+                let end = min(samples.count, Int((turn.end - mediaTimeOffset + 0.15) * 16_000))
+                guard start < end else { continue }
+                guard let recovered = try? await decode(
+                    Array(samples[start..<end]), sampleRate: 16_000,
+                    mediaTimeOffset: mediaTimeOffset + Double(start) / 16_000
+                ), !recovered.segments.isEmpty else {
+                    recoveryFailed = true
+                    continue
+                }
+                for var segment in recovered.segments {
+                    segment.speakerID = turn.id
+                    segments.append(segment)
+                }
+            }
+            segments.sort { $0.start < $1.start }
             for index in segments.indices {
                 if let id = segments[index].speakerID {
                     segments[index].speakerEmbedding = result.speakerCentroidEmbeddings[id]
                 }
             }
+            return recoveryFailed ? .recoveryFailed : .completed
         } catch {
-            // A load failure (corrupt/missing files) would repeat on every
-            // chunk; stop trying until the engine is reloaded.
-            if speakerKit == nil {
-                speakerModelUnavailable = true
-            }
+            return speakerKit == nil ? .loadFailed : .inferenceFailed
         }
+        #else
+        return .unavailable
         #endif
     }
+
+    #if canImport(SpeakerKit)
+    // A smaller cluster count alone is insufficient. Require the same turn
+    // boundaries and unchanged identities apart from a single close pair.
+    private static func onlyJoinsSimilarSingleton(
+        _ original: DiarizationResult, _ retry: DiarizationResult, counts: [Int: Int]
+    ) -> Bool {
+        guard original.segments.count == retry.segments.count else { return false }
+        var remap = [Int: Int]()
+        for (before, after) in zip(original.segments, retry.segments) {
+            guard let old = before.speaker.speakerId, let new = after.speaker.speakerId,
+                  abs(before.startTime - after.startTime) < 0.1,
+                  abs(before.endTime - after.endTime) < 0.1,
+                  remap[old] == nil || remap[old] == new else { return false }
+            remap[old] = new
+        }
+        let groups = Dictionary(grouping: remap.keys) { remap[$0] }
+        guard groups.count == counts.count - 1,
+              let pair = groups.values.first(where: { $0.count == 2 }),
+              pair.contains(where: { counts[$0] == 1 }),
+              pair.contains(where: { counts[$0, default: 0] > 1 }),
+              let distance = original.centroidCosineDistance(between: pair[0], and: pair[1])
+        else { return false }
+        return distance < 0.18
+    }
+    #endif
 
     struct SpeakerTurn {
         let id: Int
@@ -257,8 +328,31 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
                 output.append(labeled)
                 continue
             }
-            for run in runs {
-                let text = stripSpecialTokens(run.words.map(\.text).joined())
+            // Timings may cover only part of the utterance. Locate boundaries
+            // in the decoder text instead of replacing it with aligned words.
+            var boundaries = [segment.text.startIndex]
+            var cursor = segment.text.startIndex
+            for (index, run) in runs.enumerated() {
+                var anchored = false
+                for word in run.words {
+                    let token = stripSpecialTokens(word.text)
+                    guard !token.isEmpty,
+                          let range = segment.text[cursor...].range(of: token) else { continue }
+                    if !anchored && index > 0 { boundaries.append(range.lowerBound) }
+                    anchored = true
+                    cursor = range.upperBound
+                }
+            }
+            guard boundaries.count == runs.count else {
+                var labeled = segment
+                labeled.speakerID = speaker(forStart: segment.start, end: segment.end, turns: turns)
+                output.append(labeled)
+                continue
+            }
+            boundaries.append(segment.text.endIndex)
+            for (index, run) in runs.enumerated() {
+                let text = String(segment.text[boundaries[index]..<boundaries[index + 1]])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty, let first = run.words.first, let last = run.words.last else { continue }
                 output.append(EngineTranscriptSegment(
                     start: first.start,
@@ -283,7 +377,7 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
             of: "<\\|[^|]*\\|>",
             with: "",
             options: .regularExpression
-        ).trimmingCharacters(in: .whitespaces)
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -315,6 +409,11 @@ public struct WhisperKitModelDownloader: ModelContentDownloader {
                     progress(p.completedUnitCount, p.totalUnitCount > 0 ? p.totalUnitCount : nil)
                 }
             }
+        )
+        // WhisperKit otherwise attempts to fetch the tokenizer on first use,
+        // even with download disabled. Populate its local search path now.
+        _ = try await ModelUtilities.loadTokenizer(
+            for: variant == "small" ? .small : .largev3, tokenizerFolder: resolved
         )
         return resolved
     }

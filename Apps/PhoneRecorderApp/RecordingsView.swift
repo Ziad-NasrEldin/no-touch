@@ -1579,58 +1579,17 @@ struct TranscriptSection: View {
     let segments: [TranscriptSegment]
     let origin: Date?
 
-    private struct Turn: Identifiable {
-        let id: UUID
-        let key: VoiceKey?
-        let time: Date?
-        var text: String
-    }
-
-    private var turns: [Turn] {
-        var out: [Turn] = []
-        var lastKey: String?
-        for seg in segments {
-            let key = "\(seg.chunkID)-\(seg.speakerID.map(String.init) ?? "?")"
-            if key == lastKey, !out.isEmpty {
-                out[out.count - 1].text += " " + seg.text
-            } else {
-                out.append(Turn(id: seg.id, key: seg.speakerID.map { VoiceKey(seg.chunkID, $0) }, time: seg.wallStartTime, text: seg.text))
-            }
-            lastKey = key
-        }
-        return out
-    }
-
-    private var identities: [VoiceKey: Int] {
-        var result = [VoiceKey: Int]()
-        var known = [UUID: Int]()
-        var next = 0
-        for segment in segments {
-            guard let speaker = segment.speakerID else { continue }
-            let key = VoiceKey(segment.chunkID, speaker)
-            guard result[key] == nil else { continue }
-            if let person = matches[key]?.person, let index = known[person] {
-                result[key] = index
-            } else {
-                result[key] = next
-                if let person = matches[key]?.person { known[person] = next }
-                next += 1
-            }
-        }
-        return result
-    }
-
     static let palette: [Color] = [.blue, .orange, .green, .pink, .teal, .indigo, .brown]
 
     var body: some View {
-        let numbers = identities
+        let numbers = TranscriptPresentation.identities(segments, matches: matches)
         let speakerCount = Set(numbers.values).count
         Section {
             if let failure = voices.failure { Text(failure).foregroundStyle(.red) }
             if segments.isEmpty {
                 Text("Not transcribed yet.").foregroundStyle(.secondary)
             } else {
-                ForEach(turns) { turn in
+                ForEach(TranscriptPresentation.turns(segments)) { turn in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             if let key = turn.key, let index = numbers[key] {

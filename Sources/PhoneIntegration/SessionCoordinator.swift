@@ -527,6 +527,12 @@ public actor SessionCoordinator {
                 // Check the regular queue between *every* clip. Finish normal
                 // regrouping and summaries before opening a foreground scan batch.
                 if try await store.nextAnalysisJob(kind: .transcription) != nil {
+                    // Background processing cannot run SpeakerKit. Keep this
+                    // job queued for foreground instead of losing the labels.
+                    if !(await allowsTextModel()), await speakerModelsInstalled() {
+                        await emit(.info, "integration.speakers_deferred", [:])
+                        break
+                    }
                     scanBatchTotal = nil
                     job = try await runner.runNextQueuedJob(kind: .transcription)
                 } else {
