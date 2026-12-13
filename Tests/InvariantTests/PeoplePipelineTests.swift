@@ -16,7 +16,7 @@ final class PeoplePipelineTests: XCTestCase {
         let policy = Foreground()
         let counts = SegmentCounts()
         let speech = try PhoneAI.makeSpeechAdapter(
-            modelsRoot: root, allowsSpeakerDiarization: { await policy.active },
+            modelsRoot: root,
             diagnostics: { event in
                 print(event.name, event.payload)
                 counts.record(event)
@@ -125,9 +125,49 @@ final class PeoplePipelineTests: XCTestCase {
         let pending = makeMetadata(sessionID: UUID(), sequence: 0, data: a.0, wallStartedAt: Date())
         _ = try await coordinator.ingestChunk(data: a.0, metadata: pending)
         try await store.enqueueAnalysisJob(AnalysisJob(kind: .transcription, chunkID: pending.id))
-        _ = await coordinator.processAnalysisQueue()
+        let background = await coordinator.processAnalysisQueue()
+        let labeled = try await store.transcriptSegments(sessionID: pending.sessionID)
+        let groups = try await store.conversationGroups(sessionID: pending.sessionID)
         let next = try await store.nextAnalysisJob(kind: .transcription)
-        check(next?.chunkID == pending.id, "background retains pending speaker work")
+        check(background.transcriptionJobs == 1 && next == nil &&
+              Set(labeled.compactMap(\.speakerID)).count == 2, "background speakers without deferral")
+        check(background.regroupedSessions == 0 && background.intelligenceJobs == 0 && groups.isEmpty,
+              "background defers regroup and intelligence")
+
+        // Load the real Whisper model through an isolated path with no sibling
+        // speaker install. Never move or modify the user's cached models.
+        let isolated = folder.appending(path: "whisper")
+        try FileManager.default.createSymbolicLink(at: isolated, withDestinationURL: directory)
+        try await speech.engine.load(installedAt: isolated)
+        let retry = makeMetadata(sessionID: UUID(), sequence: 0, data: a.0, wallStartedAt: Date())
+        _ = try await coordinator.ingestChunk(data: a.0, metadata: retry)
+        try await store.enqueueAnalysisJob(AnalysisJob(kind: .transcription, chunkID: retry.id))
+        let failed = await coordinator.processAnalysisQueue()
+        let original = try await store.transcriptSegments(sessionID: retry.sessionID)
+        let queued = try await store.nextAnalysisJob(kind: .transcription)
+        check(failed.transcriptionJobs == 1 && queued?.chunkID == retry.id && queued?.needsSpeakers == true &&
+              !original.isEmpty && original.allSatisfy { $0.speakerID == nil }, "missing models retain text and queue retry")
+
+        try await speech.engine.load(installedAt: isolated)
+        let repeated = await coordinator.processAnalysisQueue()
+        let unchanged = try await store.transcriptSegments(sessionID: retry.sessionID)
+        let stillQueued = try await store.nextAnalysisJob(kind: .transcription)
+        check(repeated.transcriptionJobs == 1 && unchanged == original && stillQueued?.id == queued?.id &&
+              stillQueued?.needsSpeakers == true, "failed replacement keeps text without spinning")
+
+        // Cancel the drain after real inference, immediately before persistence.
+        counts.expireNextClip()
+        await Task { _ = await coordinator.processAnalysisQueue() }.value
+        let expired = try await store.nextAnalysisJob(kind: .transcription)
+        let untouched = try await store.transcriptSegments(sessionID: retry.sessionID)
+        check(expired?.id == queued?.id && expired?.attemptCount == 3 && expired?.needsSpeakers == true &&
+              untouched == original, "expiration preserves original rows and queued retry")
+        _ = await coordinator.processAnalysisQueue()
+        let fixed = try await store.transcriptSegments(sessionID: retry.sessionID)
+        let remaining = try await store.nextAnalysisJob(kind: .transcription)
+        check(remaining == nil && Set(fixed.compactMap(\.speakerID)).count == 2 &&
+              fixed.map(\.text) == labeled.map(\.text) &&
+              Set(fixed.map(\.id)).isDisjoint(with: original.map(\.id)), "later background retry replaces once with speakers")
     }
 
     // Alignment can omit words. The decoder text remains authoritative.
@@ -152,11 +192,21 @@ final class PeoplePipelineTests: XCTestCase {
         private let lock = NSLock()
         private var counts = [UUID: Int]()
 
+        private var expire = false
+
+        func expireNextClip() { lock.withLock { expire = true } }
+
         func record(_ event: DiagnosticsEvent) {
             guard event.name == "transcription.completed",
                   let chunk = event.payload["chunkID"].flatMap(UUID.init(uuidString:)),
                   let count = event.payload["segments"].flatMap(Int.init) else { return }
-            lock.withLock { counts[chunk] = count }
+            lock.withLock {
+                counts[chunk] = count
+                if expire {
+                    expire = false
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
         }
 
         func count(_ id: UUID) -> Int? { lock.withLock { counts[id] } }

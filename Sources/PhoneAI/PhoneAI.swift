@@ -38,14 +38,10 @@ public enum PhoneAI {
         gate: ModelExecutionGate = ModelExecutionGate(),
         engine: (any SpeechTranscriptionEngine)? = nil,
         configuration: SpeechAdapterConfiguration = .init(),
-        allowsSpeakerDiarization: @escaping @Sendable () async -> Bool = { true },
         diagnostics: @escaping @Sendable (DiagnosticsEvent) -> Void = { _ in }
     ) throws -> SpeechTranscriptionAdapter {
         let controller = try ModelInstallController(descriptor: descriptor, rootDirectory: modelsRoot)
-        let bound = engine ?? defaultSpeechEngine(
-            descriptor: descriptor,
-            allowsSpeakerDiarization: allowsSpeakerDiarization
-        )
+        let bound = engine ?? defaultSpeechEngine(descriptor: descriptor)
         return SpeechTranscriptionAdapter(
             engine: bound,
             installController: controller,
@@ -81,15 +77,11 @@ public enum PhoneAI {
     }
 
     private static func defaultSpeechEngine(
-        descriptor: ModelDescriptor,
-        allowsSpeakerDiarization: @escaping @Sendable () async -> Bool
+        descriptor: ModelDescriptor
     ) -> any SpeechTranscriptionEngine {
         #if canImport(WhisperKit)
         if case .whisperKitRepository = descriptor.installMethod {
-            return WhisperKitSpeechEngine(
-                descriptor: descriptor,
-                allowsSpeakerDiarization: allowsSpeakerDiarization
-            )
+            return WhisperKitSpeechEngine(descriptor: descriptor)
         }
         #endif
         return DeterministicSpeechEngine()

@@ -236,16 +236,17 @@ public actor TextIntelligenceAdapter: TextIntelligenceAdapterProtocol, EngineBac
 
     /// Releases the engine's model resources so the other lane can use the
     /// memory (R1-4). Runs under the shared `ModelExecutionGate`, so the
-    /// unload can never overlap in-flight inference on either engine; a
-    /// cancelled caller simply skips the release. The engine lazily
+    /// unload cannot overlap inference, even during cancellation. The engine lazily
     /// reloads on its next `load` — adapters already load inside the gate
     /// on every job. Call only at pipeline phase boundaries or on memory
     /// pressure — never from inside gate work (the gate is not reentrant).
     public func unloadEngine() async {
         let engine = self.engine
-        try? await gate.withExclusiveAccess {
-            await engine.unload()
-        }
+        // An expired drain still owns cleanup. Enter the gate uncancelled.
+        let gate = self.gate
+        await Task {
+            try? await gate.withExclusiveAccess { await engine.unload() }
+        }.value
     }
 
     // MARK: - Install-flow surface

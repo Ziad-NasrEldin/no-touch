@@ -22,17 +22,13 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
 
     private let variant: String
     private let descriptorID: String
-    private let allowsSpeakerDiarization: @Sendable () async -> Bool
     private var pipe: WhisperKit?
     private var speechInstallDirectory: URL?
     #if canImport(SpeakerKit)
     private var speakerKit: SpeakerKit?
     #endif
 
-    public init(
-        descriptor: ModelDescriptor,
-        allowsSpeakerDiarization: @escaping @Sendable () async -> Bool = { true }
-    ) {
+    public init(descriptor: ModelDescriptor) {
         guard case .whisperKitRepository(let variant, _) = descriptor.installMethod else {
             preconditionFailure("WhisperKitSpeechEngine requires a whisperKitRepository descriptor")
         }
@@ -43,7 +39,6 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
         self.variant = variant
         self.descriptorID = descriptor.id
         self.modelVersion = descriptor.modelVersion
-        self.allowsSpeakerDiarization = allowsSpeakerDiarization
     }
 
     public func load(installedAt directory: URL?) async throws {
@@ -98,6 +93,11 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
         output.diarization = await assignSpeakers(
             to: &output.segments, samples: samples, mediaTimeOffset: mediaTimeOffset
         )
+        #if canImport(SpeakerKit)
+        // Release the per-clip model even when inference failed or expired.
+        if let speakerKit { await speakerKit.unloadModels() }
+        speakerKit = nil
+        #endif
         try Task.checkCancellation()
         return output
     }
@@ -177,10 +177,10 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
         guard let speechDirectory = speechInstallDirectory,
               SpeakerModels.isInstalled(forSpeechInstall: speechDirectory)
         else { return .missingModels }
-        guard await allowsSpeakerDiarization() else { return .deferred }
         do {
             if speakerKit == nil {
-                speakerKit = try await SpeakerKit(PyannoteConfig(
+                try Task.checkCancellation()
+                let config = PyannoteConfig(
                     downloadBase: SpeakerModels.directory(forSpeechInstall: speechDirectory).path,
                     download: false,
                     load: true,
@@ -189,8 +189,21 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
                     fullRedundancy: false,
                     concurrentSegmenterWorkers: 1,
                     concurrentEmbedderWorkers: 1
+                )
+                // Keep the loader's config separate from the wrapper to avoid
+                // a config -> diarizer -> loader -> config retain cycle.
+                let diarizer = SpeakerKitDiarizer.pyannote(
+                    config: config,
+                    segmenterModelInfo: .segmenter(computeUnits: .cpuOnly),
+                    embedderModelInfo: .embedder(computeUnits: .cpuAndNeuralEngine),
+                    pldaModelInfo: .init(version: "pyannote-v4", variant: "W32A32",
+                                         name: "speaker_clusterer", computeUnits: .cpuOnly)
+                )
+                speakerKit = try await SpeakerKit(SpeakerKitConfig(
+                    download: false, verbose: false, logLevel: .error, load: true, diarizer: diarizer
                 ))
             }
+            try Task.checkCancellation()
             guard let speakerKit else { return .loadFailed }
             var result = try await speakerKit.diarize(audioArray: samples)
             // A change of language or pronunciation can fragment one voice.
@@ -198,8 +211,7 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
             // exchange or override the model with a prescribed speaker count.
             let counts = result.segments.compactMap { $0.speaker.speakerId }
                 .reduce(into: [Int: Int]()) { $0[$1, default: 0] += 1 }
-            if counts.count > 2, counts.values.contains(1),
-               await allowsSpeakerDiarization() {
+            if counts.count > 2, counts.values.contains(1) {
                 try Task.checkCancellation()
                 let options = PyannoteDiarizationOptions(clusterDistanceThreshold: 0.63)
                 if let alternative = try? await speakerKit.diarize(audioArray: samples, options: options),

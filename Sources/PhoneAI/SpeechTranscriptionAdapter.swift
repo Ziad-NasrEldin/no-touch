@@ -78,6 +78,12 @@ public actor SpeechTranscriptionAdapter: SpeechTranscriptionAdapterProtocol, Eng
         audioFileURL: URL,
         chunk: AudioChunkMetadata
     ) async throws -> [TranscriptSegment] {
+        try await transcribeForArchive(audioFileURL: audioFileURL, chunk: chunk).segments
+    }
+
+    func transcribeForArchive(
+        audioFileURL: URL, chunk: AudioChunkMetadata
+    ) async throws -> (segments: [TranscriptSegment], needsSpeakers: Bool) {
         try Task.checkCancellation()
 
         let targetRate = configuration.targetSampleRate
@@ -89,7 +95,7 @@ public actor SpeechTranscriptionAdapter: SpeechTranscriptionAdapterProtocol, Eng
                 maxSeconds: maxSeconds
             )
         }.value
-        guard !decoded.samples.isEmpty else { return [] }
+        guard !decoded.samples.isEmpty else { return ([], false) }
 
         if configuration.skipSilentChunks {
             let peakRMS = Self.peakWindowRMS(samples: decoded.samples, sampleRate: decoded.sampleRate)
@@ -111,7 +117,7 @@ public actor SpeechTranscriptionAdapter: SpeechTranscriptionAdapterProtocol, Eng
                         "peakRMS": String(format: "%.5f", peakRMS),
                     ]
                 ))
-                return []
+                return ([], false)
             }
         }
 
@@ -139,9 +145,6 @@ public actor SpeechTranscriptionAdapter: SpeechTranscriptionAdapterProtocol, Eng
                 payload: ["chunkID": chunk.id.uuidString]
             ))
         }
-        // If iOS deactivated us during Whisper, leave the job recoverable on
-        // foreground activation instead of committing an unlabeled success.
-        if status == .deferred { throw CancellationError() }
 
         let segments = map(
             result: result,
@@ -160,23 +163,38 @@ public actor SpeechTranscriptionAdapter: SpeechTranscriptionAdapterProtocol, Eng
                 "audioSeconds": String(format: "%.1f", decoded.duration),
             ]
         ))
-        return segments
+        // Recovery of a missed Whisper line is independent of whether
+        // SpeakerKit returned usable labels. Silence has no speakers to retry.
+        let retry: Bool
+        switch status {
+        case .missingModels, .loadFailed, .inferenceFailed:
+            retry = true
+        case .unavailable:
+            retry = engine.engineIdentifier == "whisperkit"
+        case .completed, .recoveryFailed, .noTurns:
+            retry = !segments.isEmpty && !segments.contains { segment in
+                guard let vector = segment.speakerEmbedding else { return false }
+                return segment.speakerID != nil && !vector.isEmpty && vector.allSatisfy(\.isFinite)
+            }
+        }
+        return (segments, retry)
     }
 
     // MARK: - Memory surface (phase-boundary seams only)
 
     /// Releases the engine's model resources so the other lane can use the
     /// memory (R1-4). Runs under the shared `ModelExecutionGate`, so the
-    /// unload can never overlap in-flight inference on either engine; a
-    /// cancelled caller simply skips the release. The engine lazily
+    /// unload cannot overlap inference, even during cancellation. The engine lazily
     /// reloads on its next `load` — adapters already load inside the gate
     /// on every job. Call only at pipeline phase boundaries or on memory
     /// pressure — never from inside gate work (the gate is not reentrant).
     public func unloadEngine() async {
         let engine = self.engine
-        try? await gate.withExclusiveAccess {
-            await engine.unload()
-        }
+        // An expired drain still owns cleanup. Enter the gate uncancelled.
+        let gate = self.gate
+        await Task {
+            try? await gate.withExclusiveAccess { await engine.unload() }
+        }.value
     }
 
     // MARK: - Install-flow surface (user-visible hooks only)

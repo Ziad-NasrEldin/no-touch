@@ -16,10 +16,9 @@ import os
 ///   inference is on-device; the OS may still defer heavy work on battery.
 /// - Each drain pass is bounded (`maxJobsPerKind`); the loop exits when a
 ///   pass runs nothing. Work left over reschedules a later OS window.
-/// - Expiration cancels only the drain Task; the in-flight job lands
-///   `.cancelled` and is revived by `reconcilePendingTranscriptions` on the
-///   next activation, so work is never orphaned. The runner's process-
-///   lifetime `cancelled` flag is deliberately NOT touched here — routine
+/// - Expiration cancels only the drain Task. Transcriptions requeue
+///   immediately on unwind, or on archive reopen if iOS kills the process.
+///   The runner's process-lifetime `cancelled` flag is deliberately NOT touched here — routine
 ///   OS expiration must not disable every later drain (foreground kick,
 ///   `activate()`, or another BG window). `SessionCoordinator.cancelProcessing`
 ///   remains for deliberate lifecycle shutdown only.
@@ -110,6 +109,9 @@ public final class BackgroundAnalysisScheduler: @unchecked Sendable {
             // Cancel the drain cooperatively AND report completion immediately
             // so RunningBoard never kills the process waiting for WhisperKit.
             drain.cancel()
+            if let coordinator = self?.coordinator {
+                Task { await coordinator.recordDiagnostic(name: "integration.bg_expired", payload: [:]) }
+            }
             completeOnce(false)
             self?.schedule(earliestBeginDate: Date().addingTimeInterval(15 * 60))
         }

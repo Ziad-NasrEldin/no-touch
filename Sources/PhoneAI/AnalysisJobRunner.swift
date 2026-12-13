@@ -6,7 +6,7 @@ import RecorderContracts
 /// - Bounded: each job is one chunk (transcription) or one conversation
 ///   window (intelligence); `maxJobs` caps a single drain pass.
 /// - Cancellable: `cancel()` or `Task` cancellation stops the loop between
-///   jobs and marks the in-flight job `.cancelled`; engine work itself is
+///   jobs and requeues expired transcriptions. Engine work itself is
 ///   cancellation-checked between decode, gate wait, and inference.
 /// - Resumable: jobs persist in the archive; anything left `.queued` is
 ///   picked up by the next `runQueuedJobs` call (e.g. on app foreground).
@@ -64,7 +64,7 @@ public actor AnalysisJobRunner {
     }
 
     /// Runs the oldest queued job of `kind` (any kind when nil). Returns the
-    /// job in its terminal state, or nil when nothing was queued.
+    /// job in its resulting state, or nil when nothing was queued.
     @discardableResult
     public func runNextQueuedJob(kind: AnalysisJobKind?) async throws -> AnalysisJob? {
         guard !cancelled else { return nil }
@@ -82,15 +82,23 @@ public actor AnalysisJobRunner {
             try Task.checkCancellation()
             switch job.kind {
             case .transcription, .voiceScan:
-                try await executeTranscription(job: &job)
+                if try await executeTranscription(job: &job) { return job }
             case .intelligence:
                 try await executeIntelligence(job: &job)
             }
             job.state = .succeeded
             job.lastError = nil
-        } catch is CancellationError {
-            job.state = .cancelled
-            job.lastError = "cancelled"
+        } catch where Task.isCancelled || error is CancellationError || job.needsSpeakers {
+            if job.needsSpeakers || (job.kind == .transcription && Task.isCancelled) {
+                job.state = .queued
+                dependencies.diagnostics(DiagnosticsEvent(
+                    subsystem: .ai, severity: .warning, name: "job.transcription.requeued",
+                    payload: ["job": job.id.uuidString, "reason": Task.isCancelled ? "expired" : "speaker_retry"]
+                ))
+            } else {
+                job.state = .cancelled
+                job.lastError = "cancelled"
+            }
         } catch {
             job.state = .failed
             job.lastError = String(describing: error).prefix(300).description
@@ -116,10 +124,11 @@ public actor AnalysisJobRunner {
     @discardableResult
     public func runQueuedJobs(kind: AnalysisJobKind?, maxJobs: Int = 24) async throws -> Int {
         var ran = 0
-        while !cancelled, ran < maxJobs {
+        while !cancelled, !Task.isCancelled, ran < maxJobs {
             let job = try await runNextQueuedJob(kind: kind)
-            if job == nil { break }
+            guard let job else { break }
             ran += 1
+            if job.state == .queued { break }
             // A terminal `cancelled`/`failed` job doesn't stop the drain; an
             // empty queue does.
         }
@@ -128,7 +137,8 @@ public actor AnalysisJobRunner {
 
     // MARK: - Job bodies
 
-    private func executeTranscription(job: inout AnalysisJob) async throws {
+    // True when SQLite already committed the job with its segments.
+    private func executeTranscription(job: inout AnalysisJob) async throws -> Bool {
         guard let chunkID = job.chunkID else {
             throw PhoneAIError.invalidModelDescriptor("transcription job \(job.id) has no chunkID")
         }
@@ -138,15 +148,41 @@ public actor AnalysisJobRunner {
         guard let fileURL = await dependencies.audioFileResolver(metadata) else {
             throw RecorderError.notFound
         }
-        let segments = try await dependencies.transcriber.transcribe(
-            audioFileURL: fileURL,
-            chunk: metadata
-        )
-        job.modelVersion = (dependencies.transcriber as? EngineBackedAdapter)?.engineModelVersion
-        if job.kind == .voiceScan {
-            try Task.checkCancellation()
-            guard let archive = dependencies.archive as? VoiceScanArchive else { throw RecorderError.storageFailure }
+        let segments: [TranscriptSegment]
+        let retry: Bool
+        if let adapter = dependencies.transcriber as? SpeechTranscriptionAdapter {
+            (segments, retry) = try await adapter.transcribeForArchive(audioFileURL: fileURL, chunk: metadata)
+        } else {
+            segments = try await dependencies.transcriber.transcribe(audioFileURL: fileURL, chunk: metadata)
+            retry = false
+        }
+        try Task.checkCancellation()
+        let engine = dependencies.transcriber as? EngineBackedAdapter
+        job.modelVersion = engine?.engineModelVersion
+        let archive = dependencies.archive as? VoiceScanArchive
+        if job.kind == .voiceScan || job.needsSpeakers {
+            guard let archive else { throw RecorderError.storageFailure }
+            if retry {
+                job.lastError = AnalysisJob.speakerRetry
+                throw RecorderError.modelNotReady
+            }
+            // The store rolls back an empty or unlabelled replacement.
             try await archive.finishVoiceScan(job, segments: segments)
+            job.state = .succeeded
+            job.lastError = nil
+        } else if let archive {
+            var result = job
+            result.state = retry ? .queued : .succeeded
+            result.lastError = retry ? AnalysisJob.speakerRetry : nil
+            result.updatedAt = Date()
+            try await archive.finishTranscription(result, segments: segments)
+            job = result
+            if retry {
+                dependencies.diagnostics(DiagnosticsEvent(
+                    subsystem: .ai, severity: .warning, name: "diarization.retry_queued",
+                    payload: ["chunkID": chunkID.uuidString]
+                ))
+            }
         } else {
             try await dependencies.archive.upsertTranscriptSegments(segments)
         }
@@ -155,6 +191,7 @@ public actor AnalysisJobRunner {
             name: "job.transcription.completed",
             payload: ["job": job.id.uuidString, "segments": "\(segments.count)"]
         ))
+        return archive != nil
     }
 
     private func executeIntelligence(job: inout AnalysisJob) async throws {

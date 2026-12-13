@@ -36,6 +36,7 @@ public protocol PhoneReceiveServiceProtocol: Sendable {
 
 /// A rescan must commit the replacement transcript and its job together.
 public protocol VoiceScanArchive: Sendable {
+    func finishTranscription(_ job: AnalysisJob, segments: [TranscriptSegment]) async throws
     func finishVoiceScan(_ job: AnalysisJob, segments: [TranscriptSegment]) async throws
 }
 

@@ -17,6 +17,10 @@ public enum AnalysisJobState: String, Codable, Sendable {
 /// Durable, resumable unit of local AI work. Bounded (one chunk or one
 /// conversation window) so retries never duplicate results.
 public struct AnalysisJob: Codable, Sendable, Equatable, Identifiable {
+    // Persist the retry phase across crashes without changing the jobs schema.
+    public static let speakerRetry = "speaker_retry"
+    public var needsSpeakers: Bool { kind != .intelligence && lastError == Self.speakerRetry }
+
     public var id: UUID
     public var kind: AnalysisJobKind
     public var state: AnalysisJobState

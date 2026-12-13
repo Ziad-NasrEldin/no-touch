@@ -57,7 +57,7 @@ public struct EngineTranscriptionResult: Sendable, Equatable {
     public var detectedLanguage: String?
     public var segments: [EngineTranscriptSegment]
     public enum Diarization: String, Sendable {
-        case unavailable, missingModels, deferred, loadFailed, inferenceFailed, recoveryFailed, noTurns, completed
+        case unavailable, missingModels, loadFailed, inferenceFailed, recoveryFailed, noTurns, completed
     }
     public var diarization: Diarization = .unavailable
 

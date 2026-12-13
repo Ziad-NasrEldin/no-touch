@@ -149,7 +149,7 @@ final class PhoneRecorderModel: ObservableObject {
             onDeferredWork: {
                 policyRelay.deferWork()
             },
-            // Text model (MLX) and SpeakerKit touch the GPU → strictly `.active`
+            // Only the MLX text model uses the GPU → strictly `.active`
             // (never `.inactive` during screen-lock transition or `.background`).
             allowsTextModel: {
                 await MainActor.run { UIApplication.shared.applicationState == .active }

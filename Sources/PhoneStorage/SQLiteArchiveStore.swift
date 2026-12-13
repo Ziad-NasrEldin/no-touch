@@ -161,15 +161,21 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
         try writeSegments(segments, replacing: nil)
     }
 
-    private func writeSegments(_ segments: [TranscriptSegment], replacing job: AnalysisJob?) throws {
+    private func writeSegments(_ segments: [TranscriptSegment], replacing job: AnalysisJob?, initial: AnalysisJob? = nil) throws {
         try database.inTransaction {
+            if let initial {
+                try Task.checkCancellation()
+                guard try database.scalarInt("SELECT COUNT(*) FROM jobs WHERE id=? AND state='running'",
+                                             [.uuid(initial.id)]) == 1 else { throw CancellationError() }
+                try database.execute(Self.jobInsertSQL, Self.jobParams(initial))
+            }
             if let job, let chunk = job.chunkID {
                 guard try database.scalarInt("SELECT COUNT(*) FROM jobs WHERE id=? AND state='running'",
                                              [.uuid(job.id)]) == 1 else { throw CancellationError() }
                 let ids = try database.query("SELECT id FROM segments WHERE chunk_id=?", [.uuid(chunk)]) {
                     ArchiveDatabase.uuid($0, 0)
                 }
-                guard !ids.isEmpty,
+                guard job.kind == .transcription || !ids.isEmpty,
                       try database.scalarInt("SELECT COUNT(*) FROM voices WHERE chunk=? AND vector IS NOT NULL",
                                              [.uuid(chunk)]) == 0,
                       let record = try chunkRecord(id: chunk), record.state == ChunkRecord.stored,
@@ -235,9 +241,11 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
                 guard try database.scalarInt("SELECT COUNT(*) FROM voices WHERE chunk=? AND vector IS NOT NULL",
                                              [.uuid(chunk)]) > 0 else { throw RecorderError.modelNotReady }
                 job.state = .succeeded
+                job.lastError = nil
                 job.updatedAt = Date()
                 try database.execute(Self.jobInsertSQL, Self.jobParams(job))
             }
+            if initial != nil || job != nil { try Task.checkCancellation() }
         }
     }
 
@@ -444,7 +452,10 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
             let priority = kind == .voiceScan
                 ? " AND NOT EXISTS (SELECT 1 FROM jobs WHERE state='queued' AND kind='transcription')" : ""
             return try database.querySingle(
-                sql + " AND kind = ?" + priority + " ORDER BY created_at LIMIT 1",
+                sql + " AND kind = ?" + priority + """
+                 ORDER BY CASE WHEN last_error='speaker_retry' THEN 1 ELSE 0 END,
+                          CASE WHEN last_error='speaker_retry' THEN updated_at ELSE created_at END LIMIT 1
+                """,
                 [.text(kind.rawValue)],
                 row: Self.mapJob
             )
@@ -454,7 +465,7 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
 
     public func updateAnalysisJob(_ job: AnalysisJob) async throws {
         try ensureOpen()
-        if job.kind == .voiceScan {
+        if job.kind == .voiceScan || job.needsSpeakers {
             // Cancel removes the batch. Never recreate it from a stale runner.
             let expected = job.state == .running ? "queued" : "running"
             guard try database.scalarInt("SELECT COUNT(*) FROM jobs WHERE id=? AND state=?",
@@ -793,6 +804,10 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
         var expiredCount = 0
         for record in candidates {
             try removeChunkFile(relativePath: record.relativePath)
+            try database.execute("""
+                UPDATE jobs SET state='cancelled' WHERE chunk_id=? AND last_error='speaker_retry'
+                AND state IN ('queued','running')
+                """, [.uuid(record.id)])
             try database.execute(
                 "UPDATE chunks SET state = ? WHERE id = ?",
                 [.text(ChunkRecord.expired), .uuid(record.id)]
@@ -1066,7 +1081,7 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
             // A scan started before this deletion must not bring back
             // the removed conversation from a still-shared audio file.
             try database.execute("""
-                UPDATE jobs SET state='cancelled' WHERE kind='voiceScan'
+                UPDATE jobs SET state='cancelled' WHERE (kind='voiceScan' OR last_error='speaker_retry')
                 AND chunk_id=? AND state IN ('queued','running')
                 """, [.uuid(chunkID)])
             if remaining == 0 {
@@ -1418,6 +1433,7 @@ extension SQLiteArchiveStore: VoiceScanArchive {
         let rows = try database.query("""
             SELECT c.id, c.state, c.relative_path FROM chunks c
             WHERE EXISTS (SELECT 1 FROM segments s WHERE s.chunk_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.chunk_id=c.id AND j.kind='transcription' AND j.last_error='speaker_retry')
             AND NOT EXISTS (SELECT 1 FROM voices v WHERE v.chunk=c.id AND v.vector IS NOT NULL)
             ORDER BY c.session_id, c.sequence_number
             """) { (ArchiveDatabase.uuid($0, 0), ArchiveDatabase.text($0, 1), ArchiveDatabase.text($0, 2)) }
@@ -1474,8 +1490,15 @@ extension SQLiteArchiveStore: VoiceScanArchive {
         try database.execute("DELETE FROM jobs WHERE kind='voiceScan'")
     }
 
+    public func finishTranscription(_ job: AnalysisJob, segments: [TranscriptSegment]) throws {
+        try ensureOpen()
+        guard job.kind == .transcription, segments.allSatisfy({ $0.chunkID == job.chunkID })
+        else { throw RecorderError.notFound }
+        try writeSegments(segments, replacing: nil, initial: job)
+    }
+
     public func finishVoiceScan(_ job: AnalysisJob, segments: [TranscriptSegment]) throws {
-        guard job.kind == .voiceScan, job.chunkID != nil, !segments.isEmpty else { throw RecorderError.notFound }
+        guard job.kind == .voiceScan || job.needsSpeakers, job.chunkID != nil, !segments.isEmpty else { throw RecorderError.notFound }
         try ensureOpen()
         try writeSegments(segments, replacing: job)
     }

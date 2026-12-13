@@ -202,7 +202,6 @@ public actor SessionCoordinator {
             descriptor: speechDescriptor,
             modelsRoot: root,
             gate: gate,
-            allowsSpeakerDiarization: { await textPolicyRelay.evaluate() },
             diagnostics: diagnostics
         )
         let intelligence = try PhoneAI.makeTextAdapter(
@@ -487,7 +486,8 @@ public actor SessionCoordinator {
     /// engine while another pass is actively using it.
     public func processAnalysisQueue(
         maxJobsPerKind: Int = 24,
-        isManual: Bool = false
+        isManual: Bool = false,
+        retryBefore: Date = Date()
     ) async -> DrainSummary {
         guard await acquireDrainSlot() else { return DrainSummary() }
         defer { releaseDrainSlot() }
@@ -525,22 +525,22 @@ public actor SessionCoordinator {
             let job: AnalysisJob?
             do {
                 // Check the regular queue between *every* clip. Finish normal
-                // regrouping and summaries before opening a foreground scan batch.
-                if try await store.nextAnalysisJob(kind: .transcription) != nil {
-                    // Background processing cannot run SpeakerKit. Keep this
-                    // job queued for foreground instead of losing the labels.
-                    if !(await allowsTextModel()), await speakerModelsInstalled() {
-                        await emit(.info, "integration.speakers_deferred", [:])
-                        break
+                // regrouping and summaries before opening a scan batch when active.
+                if let next = try await store.nextAnalysisJob(kind: .transcription) {
+                    // New clips go first. Try each pending replacement at most
+                    // once per drain opportunity, even across automatic passes.
+                    if next.needsSpeakers {
+                        guard next.updatedAt < retryBefore, await speakerModelsInstalled() else { break }
                     }
                     scanBatchTotal = nil
                     job = try await runner.runNextQueuedJob(kind: .transcription)
                 } else {
                     guard scanBatchTotal != nil || summary.transcriptionJobs == 0,
-                          try await store.nextAnalysisJob(kind: .voiceScan) != nil,
-                          await canDrainNow(), await allowsTextModel(), await speakerModelsInstalled()
+                          let scan = try await store.nextAnalysisJob(kind: .voiceScan),
+                          !scan.needsSpeakers || scan.updatedAt < retryBefore,
+                          await speakerModelsInstalled()
                     else { break }
-                    if await intelligence.readiness() == .ready,
+                    if await allowsTextModel(), await intelligence.readiness() == .ready,
                        try await store.nextAnalysisJob(kind: .intelligence) != nil { break }
                     if scanBatchTotal == nil {
                         scanBatchTotal = min(maxJobsPerKind, await queuedJobCount(kind: .voiceScan))
@@ -567,7 +567,7 @@ public actor SessionCoordinator {
         // (app backgrounded or inactive) they wait for the next foreground pass.
         // Also unload WhisperKit immediately when backgrounded so we never
         // hold ~1+ GB resident in the background across Jetsam checks.
-        guard await allowsTextModel() else {
+        guard !Task.isCancelled, await allowsTextModel() else {
             await unloadSpeechEngineIfLoaded()
             await emit(.info, "integration.drain_completed", [
                 "transcription_jobs": "\(summary.transcriptionJobs)",
@@ -913,7 +913,7 @@ public actor SessionCoordinator {
             }
             // Cancelled jobs are not verdicts — a BG expiration or app kill
             // put them there. Requeue so the work isn't orphaned.
-            for job in try await store.analysisJobs(state: .cancelled) where job.kind != .voiceScan {
+            for job in try await store.analysisJobs(state: .cancelled) where job.kind != .voiceScan && !job.needsSpeakers {
                 let targetAlive: Bool
                 if let chunkID = job.chunkID {
                     // Playable file = still-live chunk (tombstoned and
@@ -977,6 +977,7 @@ public actor SessionCoordinator {
             drainScheduled = false
             activeAutomaticDrainTask = nil
         }
+        let retryBefore = Date()
         var again = true
         while again && !Task.isCancelled {
             guard await self.canDrainNow() else {
@@ -985,7 +986,7 @@ public actor SessionCoordinator {
                 return
             }
             drainAgain = false
-            let summary = await self.processAnalysisQueue()
+            let summary = await self.processAnalysisQueue(retryBefore: retryBefore)
             if Task.isCancelled { return }
             let ran = summary.transcriptionJobs + summary.intelligenceJobs
             let remaining = await self.queuedJobCount()
@@ -1040,6 +1041,7 @@ public actor SessionCoordinator {
         }
         try await SpeakerModels.install(forSpeechInstall: speech)
         await emit(.info, "integration.speaker_models_installed", [:])
+        scheduleDrain()
     }
     public func cancelModelInstalls() async {
         await transcriber.cancelInstall()
