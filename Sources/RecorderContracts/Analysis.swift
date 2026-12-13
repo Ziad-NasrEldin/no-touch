@@ -2,6 +2,7 @@ import Foundation
 
 public enum AnalysisJobKind: String, Codable, Sendable {
     case transcription
+    case voiceScan
     case intelligence
 }
 

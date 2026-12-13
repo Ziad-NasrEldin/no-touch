@@ -94,6 +94,41 @@ final class PhoneRecorderModel: ObservableObject {
 
     /// Speaker-separation models (installed with "Install models").
     @Published var speakerModelsReady = false
+    @Published var voiceScan: VoiceScanStatus?
+    @Published var scanError: String?
+
+    func refreshScan() async {
+        #if DEBUG
+        if UIFixtures.isEnabled { applyFixtureStatus(); return }
+        #endif
+        guard let coordinator else { scanError = Self.storageUnavailableMessage; return }
+        do {
+            voiceScan = try await coordinator.voiceStore.voiceScanStatus()
+        } catch { scanError = "Couldn’t check older recordings." }
+    }
+
+    func changeScan(starting count: Int?) {
+        scanError = nil
+        #if DEBUG
+        if UIFixtures.isEnabled {
+            voiceScan = count.map { .scanning(completed: 12, total: $0) } ?? .ready(eligible: 30, missing: 2)
+            return
+        }
+        #endif
+        guard let coordinator else { return }
+        Task {
+            do {
+                if let count { try await coordinator.startVoiceScan(expectedCount: count) }
+                else { try await coordinator.voiceStore.cancelVoiceScan() }
+            } catch { scanError = "Couldn’t update the scan. Try again." }
+            await refreshScan()
+        }
+    }
+
+    var scanInProgress: Bool {
+        if case .scanning = voiceScan { return true }
+        return false
+    }
 
     var allModelsReady: Bool {
         speechReadiness == .ready && textReadiness == .ready && speakerModelsReady
@@ -278,8 +313,9 @@ final class PhoneRecorderModel: ObservableObject {
         speakerModelsReady = await coordinator.speakerModelsInstalled()
 
         let queued = (try? await store.analysisJobs(state: .queued)) ?? []
-        let failed = (try? await store.analysisJobs(state: .failed)) ?? []
-        queuedJobs = queued.count
+        let failed = ((try? await store.analysisJobs(state: .failed)) ?? []).filter { $0.kind != .voiceScan }
+        queuedJobs = queued.filter { $0.kind != .voiceScan }.count
+        if scanInProgress || queued.contains(where: { $0.kind == .voiceScan }) { await refreshScan() }
         let running = (try? await store.analysisJobs(state: .running)) ?? []
         let pending = queued + running
         pendingTranscriptions = pending.filter { $0.kind == .transcription }.count
@@ -345,7 +381,7 @@ final class PhoneRecorderModel: ObservableObject {
                 let retriedTranscription = await coordinator.requeueFailedJobs(kind: .transcription, triggerDrain: false)
                 let retriedIntelligence = await coordinator.requeueFailedJobs(kind: .intelligence, triggerDrain: false)
                 await self.refresh()
-                if retriedTranscription + retriedIntelligence > 0 || self.queuedJobs > 0 {
+                if retriedTranscription + retriedIntelligence > 0 || self.queuedJobs > 0 || self.scanInProgress {
                     self.statusMessage = "Models installed. Processing your recordings…"
                     coordinator.kickProcessing()
                 } else {
@@ -583,6 +619,8 @@ final class PhoneRecorderModel: ObservableObject {
         speechReadiness = .ready
         textReadiness = .ready
         speakerModelsReady = !UserDefaults.standard.bool(forKey: "NoTouchFixtureNoSpeakerModels")
+        if voiceScan == nil { voiceScan = UIFixtures.scanStatus }
+        if UIFixtures.scanDemo == "missing" { speakerModelsReady = false }
         // -NoTouchFixturePending N: N clips to transcribe (plus 2 summaries).
         let pendingFixture = UserDefaults.standard.integer(forKey: "NoTouchFixturePending")
         pendingTranscriptions = pendingFixture
@@ -661,7 +699,12 @@ struct PhoneRecorderApp: App {
     var body: some Scene {
         WindowGroup {
             #if DEBUG
-            if UIFixtures.isEnabled, UserDefaults.standard.bool(forKey: "NoTouchVoiceDemo"),
+            if UIFixtures.isEnabled, let demo = UIFixtures.scanDemo {
+                NavigationStack {
+                    if demo == "status" { ContentView(model: model) }
+                    else { PeopleView() }
+                }
+            } else if UIFixtures.isEnabled, UserDefaults.standard.bool(forKey: "NoTouchVoiceDemo"),
                let recording = UIFixtures.cachedDays.flatMap(\.recordings).first(where: { $0.title == "Daily standup" }) {
                 NavigationStack {
                     List { TranscriptSection(segments: recording.segments, origin: recording.startedAt) }

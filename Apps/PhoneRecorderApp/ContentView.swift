@@ -106,7 +106,10 @@ struct ContentView: View {
                     }
                 }
 
-                ProcessNowButton(model: model)
+                if !model.scanInProgress || model.pendingTranscriptions + model.pendingSummaries + model.failedJobs > 0 {
+                    ProcessNowButton(model: model)
+                }
+                VoiceScanRow(model: model)
 
                 if !model.isProcessing, !model.analysisActivity.isActive,
                    let status = model.statusMessage, !status.isEmpty {

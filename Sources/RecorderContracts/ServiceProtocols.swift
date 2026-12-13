@@ -34,6 +34,11 @@ public protocol PhoneReceiveServiceProtocol: Sendable {
     func receivedChunks(sessionID: UUID) async -> [AudioChunkMetadata]
 }
 
+/// A rescan must commit the replacement transcript and its job together.
+public protocol VoiceScanArchive: Sendable {
+    func finishVoiceScan(_ job: AnalysisJob, segments: [TranscriptSegment]) async throws
+}
+
 /// S1 boundary: archive persistence, job queue, overrides, and deletion.
 public protocol ConversationArchiveStoreProtocol: Sendable {
     func upsertTranscriptSegments(_ segments: [TranscriptSegment]) async throws

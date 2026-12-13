@@ -7,6 +7,17 @@ import RecorderContracts
 /// Enabled with the launch argument `-NoTouchUIFixtures YES`; Release and
 /// TestFlight builds do not contain this file's code.
 enum UIFixtures {
+    // -NoTouchUIFixtures YES -NoTouchScanDemo eligible|scanning|done|empty|missing|status
+    static var scanDemo: String? { UserDefaults.standard.string(forKey: "NoTouchScanDemo") }
+    static var scanStatus: VoiceScanStatus {
+        switch scanDemo {
+        case "scanning", "status": .scanning(completed: 12, total: 42)
+        case "done": .done(scanned: 40, skipped: 2, retryable: 0)
+        case "empty": .ready(eligible: 0, missing: 0)
+        default: .ready(eligible: 42, missing: 2)
+        }
+    }
+
     static var isEnabled: Bool {
         UserDefaults.standard.bool(forKey: "NoTouchUIFixtures")
     }

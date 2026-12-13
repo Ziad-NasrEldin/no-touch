@@ -81,7 +81,7 @@ public actor AnalysisJobRunner {
         do {
             try Task.checkCancellation()
             switch job.kind {
-            case .transcription:
+            case .transcription, .voiceScan:
                 try await executeTranscription(job: &job)
             case .intelligence:
                 try await executeIntelligence(job: &job)
@@ -142,8 +142,14 @@ public actor AnalysisJobRunner {
             audioFileURL: fileURL,
             chunk: metadata
         )
-        try await dependencies.archive.upsertTranscriptSegments(segments)
         job.modelVersion = (dependencies.transcriber as? EngineBackedAdapter)?.engineModelVersion
+        if job.kind == .voiceScan {
+            try Task.checkCancellation()
+            guard let archive = dependencies.archive as? VoiceScanArchive else { throw RecorderError.storageFailure }
+            try await archive.finishVoiceScan(job, segments: segments)
+        } else {
+            try await dependencies.archive.upsertTranscriptSegments(segments)
+        }
         dependencies.diagnostics(DiagnosticsEvent(
             subsystem: .ai,
             name: "job.transcription.completed",

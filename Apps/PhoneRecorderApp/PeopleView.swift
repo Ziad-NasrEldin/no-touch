@@ -98,6 +98,7 @@ struct PeopleView: View {
             } footer: {
                 Text("Voice matching happens on this device. Voice profiles stay here unless you export all data.")
             }
+            Section { VoiceScanRow(model: .shared) }
             if let failure = voices.failure { Text(failure).foregroundStyle(.red) }
         }
         .readableContentWidth()
@@ -164,5 +165,81 @@ struct VoicePicker: View {
     private func choose(_ choice: VoiceChoice) {
         voices.update({ try await $0.labelVoice(key, as: choice) }, rematch: true)
         dismiss()
+    }
+}
+
+struct VoiceScanRow: View {
+    @ObservedObject var model: PhoneRecorderModel
+    @State private var confirming = false
+    @State private var count = 0
+
+    private let explanation = "Run speech and speaker models again on saved audio to recognize people you’ve named. New transcripts and summaries may differ slightly."
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch model.voiceScan {
+            case let .scanning(completed, total):
+                Text("Scanning older recordings · \(completed) of \(total)")
+                    .font(.headline).monospacedDigit()
+                ProgressView(value: Double(completed), total: Double(total))
+                HStack {
+                    Text(model.speakerModelsReady ? "Keep the app open to continue." : "Install speaker labels in Status to continue.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(role: .destructive) { model.changeScan(starting: nil) } label: {
+                        Text("Cancel").frame(minHeight: 44)
+                    }
+                        .buttonStyle(.borderless)
+                }
+            case let .done(scanned, skipped, retryable):
+                Label("Older recordings scanned · \(scanned) \(scanned == 1 ? "clip" : "clips"), \(skipped) skipped",
+                      systemImage: "checkmark.circle")
+                if retryable > 0 { scanAction(retryable) }
+            case let .ready(eligible, missing):
+                scanAction(eligible)
+                if missing > 0 {
+                    Text(missing == 1 ? "1 clip can’t be scanned because its audio was deleted." :
+                         "\(missing) clips can’t be scanned because their audio was deleted.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            case nil:
+                if model.scanError == nil { ProgressView("Checking older recordings…") }
+            }
+            if let error = model.scanError { Text(error).font(.footnote).foregroundStyle(.red) }
+        }
+        .padding(.vertical, 4)
+        .fixedSize(horizontal: false, vertical: true)
+        .task { await model.refreshScan() }
+        .alert("Scan \(count) \(count == 1 ? "clip" : "clips") from older recordings?", isPresented: $confirming) {
+            Button("Cancel", role: .cancel) {}
+            Button("Scan") { model.changeScan(starting: count) }
+        } message: {
+            Text(explanation)
+        }
+    }
+
+    @ViewBuilder private func scanAction(_ eligible: Int) -> some View {
+        if eligible == 0 {
+            Label("Nothing to scan", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+        } else if !model.speakerModelsReady {
+            Label("Scan older recordings", systemImage: "waveform.badge.magnifyingglass")
+                .foregroundStyle(.secondary)
+            Text("Go to Status → Install speaker labels before scanning.")
+                .font(.footnote).foregroundStyle(.secondary)
+        } else {
+            Button {
+                count = eligible
+                confirming = true
+            } label: {
+                HStack {
+                    Label("Scan older recordings", systemImage: "waveform.badge.magnifyingglass")
+                    Spacer()
+                    Text(eligible == 1 ? "1 clip" : "\(eligible) clips").foregroundStyle(Color.secondary)
+                }
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }.buttonStyle(.borderless)
+            Text(explanation).font(.footnote).foregroundStyle(.secondary)
+        }
     }
 }

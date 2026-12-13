@@ -348,7 +348,7 @@ public actor SessionCoordinator {
     /// a job that keeps failing stops after `maxAutomaticAttempts`.
     public func retryTransientFailures() async {
         guard let failed = try? await store.analysisJobs(state: .failed) else { return }
-        for job in failed where job.attemptCount < Self.maxAutomaticAttempts {
+        for job in failed where job.kind != .voiceScan && job.attemptCount < Self.maxAutomaticAttempts {
             var revived = job
             revived.state = .queued
             revived.updatedAt = Date()
@@ -508,6 +508,7 @@ public actor SessionCoordinator {
         var dirtySessions = Set<UUID>()
         let speechReady = await transcriber.readiness() == .ready
         var transcriptionTotal = speechReady ? await queuedJobCount(kind: .transcription) : 0
+        var scanBatchTotal: Int?
         while speechReady, summary.transcriptionJobs < maxJobsPerKind, !Task.isCancelled {
             if transcriptionTotal > 0 {
                 let current = summary.transcriptionJobs + 1
@@ -523,7 +524,25 @@ public actor SessionCoordinator {
             }
             let job: AnalysisJob?
             do {
-                job = try await runner.runNextQueuedJob(kind: .transcription)
+                // Check the regular queue between *every* clip. Finish normal
+                // regrouping and summaries before opening a foreground scan batch.
+                if try await store.nextAnalysisJob(kind: .transcription) != nil {
+                    scanBatchTotal = nil
+                    job = try await runner.runNextQueuedJob(kind: .transcription)
+                } else {
+                    guard scanBatchTotal != nil || summary.transcriptionJobs == 0,
+                          try await store.nextAnalysisJob(kind: .voiceScan) != nil,
+                          await canDrainNow(), await allowsTextModel(), await speakerModelsInstalled()
+                    else { break }
+                    if await intelligence.readiness() == .ready,
+                       try await store.nextAnalysisJob(kind: .intelligence) != nil { break }
+                    if scanBatchTotal == nil {
+                        scanBatchTotal = min(maxJobsPerKind, await queuedJobCount(kind: .voiceScan))
+                    }
+                    let current = summary.transcriptionJobs + 1
+                    activity.setPhase(.transcribing(current: current, total: max(current, scanBatchTotal ?? current)))
+                    job = try await runner.runNextQueuedJob(kind: .voiceScan)
+                }
             } catch {
                 await emit(.error, "integration.drain_error", ["kind": "transcription", "error": errorClass(error)])
                 break
@@ -605,6 +624,7 @@ public actor SessionCoordinator {
         }
         var intelligenceTotal = hasQueuedIntelligence ? await queuedJobCount(kind: .intelligence) : 0
         while hasQueuedIntelligence, summary.intelligenceJobs < maxJobsPerKind, !Task.isCancelled {
+            if scanBatchTotal != nil, (try? await store.nextAnalysisJob(kind: .transcription)) != nil { break }
             let current = summary.intelligenceJobs + 1
             intelligenceTotal = min(max(intelligenceTotal, current), maxJobsPerKind)
             activity.setPhase(.summarizing(current: current, total: intelligenceTotal))
@@ -887,7 +907,7 @@ public actor SessionCoordinator {
             }
             // Cancelled jobs are not verdicts — a BG expiration or app kill
             // put them there. Requeue so the work isn't orphaned.
-            for job in try await store.analysisJobs(state: .cancelled) {
+            for job in try await store.analysisJobs(state: .cancelled) where job.kind != .voiceScan {
                 let targetAlive: Bool
                 if let chunkID = job.chunkID {
                     // Playable file = still-live chunk (tombstoned and
@@ -926,6 +946,12 @@ public actor SessionCoordinator {
         }
         if triggerDrain && requeued > 0 { scheduleDrain() }
         return requeued
+    }
+
+    public func startVoiceScan(expectedCount: Int) async throws {
+        guard await speakerModelsInstalled() else { throw RecorderError.modelNotReady }
+        try await store.beginVoiceScan(expectedCount: expectedCount)
+        scheduleDrain()
     }
 
     private func scheduleDrain() {
