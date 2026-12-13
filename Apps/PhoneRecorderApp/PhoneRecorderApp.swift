@@ -51,6 +51,10 @@ final class PhoneRecorderModel: ObservableObject {
     @Published var textFailureReason: String?
 
     @Published var queuedJobs = 0
+    /// Clips still waiting for (or in) transcription.
+    @Published var pendingTranscriptions = 0
+    /// Conversations still waiting for (or in) a title and summary.
+    @Published var pendingSummaries = 0
     @Published var failedJobs = 0
     @Published var sessionCount = 0
     @Published var chunkCount = 0
@@ -276,6 +280,10 @@ final class PhoneRecorderModel: ObservableObject {
         let queued = (try? await store.analysisJobs(state: .queued)) ?? []
         let failed = (try? await store.analysisJobs(state: .failed)) ?? []
         queuedJobs = queued.count
+        let running = (try? await store.analysisJobs(state: .running)) ?? []
+        let pending = queued + running
+        pendingTranscriptions = pending.filter { $0.kind == .transcription }.count
+        pendingSummaries = pending.filter { $0.kind == .intelligence }.count
         failedJobs = failed.count
         recentJobError = failed.sorted { $0.updatedAt > $1.updatedAt }.first?.lastError.map(FriendlyError.from(raw:))
 
@@ -575,10 +583,14 @@ final class PhoneRecorderModel: ObservableObject {
         speechReadiness = .ready
         textReadiness = .ready
         speakerModelsReady = !UserDefaults.standard.bool(forKey: "NoTouchFixtureNoSpeakerModels")
+        // -NoTouchFixturePending N: N clips to transcribe (plus 2 summaries).
+        let pendingFixture = UserDefaults.standard.integer(forKey: "NoTouchFixturePending")
+        pendingTranscriptions = pendingFixture
+        pendingSummaries = pendingFixture > 0 ? 2 : 0
+        queuedJobs = pendingTranscriptions + pendingSummaries
         sessionCount = 2
         chunkCount = 67
         groupCount = 3
-        queuedJobs = 1
         failedJobs = 0
         engineLabel = "Speech: WhisperKit (on-device) · Text: MLX (on-device)"
     }

@@ -17,7 +17,7 @@ struct ContentView: View {
                                    : "Your Apple Watch or iPhone records in short clips and saves them on this iPhone.")
                     HowItWorksStep(number: 2, text: "The speech model turns each clip into text.")
                     HowItWorksStep(number: 3, text: "The text model groups the text into conversations and adds a title, summary, and category.")
-                    Text("Install both models once over Wi-Fi (about 1.7 GB), then tap Process now. After that, processing runs automatically. Everything stays on your device.")
+                    Text("Install the models once over Wi-Fi, then tap Process now. After that, processing runs automatically. Everything stays on your device.")
                         .foregroundStyle(.secondary)
                 }
                 .font(.footnote)
@@ -29,6 +29,7 @@ struct ContentView: View {
             Section {
                 ModelStatusRow(
                     title: "Speech model",
+                    info: .speech,
                     state: model.speechReadiness,
                     progress: model.speechProgress,
                     downloadedBytes: model.speechDownloadedBytes,
@@ -38,22 +39,21 @@ struct ContentView: View {
 
                 ModelStatusRow(
                     title: "Text model",
+                    info: .text,
                     state: model.textReadiness,
                     progress: model.textProgress,
                     downloadedBytes: model.textDownloadedBytes,
                     expectedBytes: model.textExpectedBytes,
                     failureReason: model.textFailureReason
                 )
-                LabeledContent("Speaker labels") {
+                LabeledContent {
                     Text(model.speakerModelsReady ? "Ready" : "Not installed")
                         .foregroundStyle(model.speakerModelsReady ? .green : .secondary)
+                } label: {
+                    ModelTitle(title: "Speaker labels", info: .speakers)
                 }
             } header: {
                 Text("Models")
-            } footer: {
-                if !model.engineLabel.isEmpty {
-                    Text(model.engineLabel)
-                }
             }
 
             Section("Library") {
@@ -271,6 +271,7 @@ private struct ProblemRow: View {
 
 private struct ModelStatusRow: View {
     let title: String
+    let info: ModelInfo
     let state: ModelReadinessState
     let progress: Double
     let downloadedBytes: Int64
@@ -279,7 +280,7 @@ private struct ModelStatusRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            LabeledContent(title) {
+            LabeledContent {
                 HStack(spacing: 6) {
                     if state == .verifying || (state == .downloading && progress <= 0) {
                         ProgressView()
@@ -288,6 +289,8 @@ private struct ModelStatusRow: View {
                     Text(statusText)
                         .foregroundStyle(statusColor)
                 }
+            } label: {
+                ModelTitle(title: title, info: info)
             }
             if state == .downloading && progress > 0 {
                 ProgressView(value: min(max(progress, 0), 1))
@@ -857,8 +860,36 @@ struct ExportDataView: View {
 /// on-device pipeline is doing, for manual and automatic passes alike.
 struct ProcessNowButton: View {
     @ObservedObject var model: PhoneRecorderModel
+    /// The "Everything is processed" state belongs on Status; a recording's
+    /// own detail screen shows the button only when that item still needs work.
+    var showsAllProcessed = true
 
     private var isBusy: Bool { model.isProcessing || model.analysisActivity.isActive }
+
+    private var pendingTotal: Int { model.pendingTranscriptions + model.pendingSummaries }
+
+    /// Nothing left to do: models ready, recordings exist, no queued or failed work.
+    private var isAllProcessed: Bool {
+        model.speechReadiness == .ready
+            && model.chunkCount > 0
+            && pendingTotal == 0
+            && model.failedJobs == 0
+    }
+
+    private var pendingSummary: String? {
+        var parts: [String] = []
+        let clips = model.pendingTranscriptions
+        let summaries = model.pendingSummaries
+        if clips > 0 { parts.append("\(clips) \(clips == 1 ? "clip" : "clips") to transcribe") }
+        if summaries > 0 { parts.append("\(summaries) \(summaries == 1 ? "summary" : "summaries") to write") }
+        if model.failedJobs > 0 {
+            parts.append("\(model.failedJobs) couldn't be processed")
+        }
+        if parts.isEmpty {
+            return model.chunkCount == 0 ? "No recordings yet." : nil
+        }
+        return parts.joined(separator: " · ")
+    }
 
     var body: some View {
         Group {
@@ -866,13 +897,51 @@ struct ProcessNowButton: View {
                 // Not a disabled button: disabled styling would wash out the
                 // status text the user needs to read.
                 ProcessingActivityView(activity: model.analysisActivity)
+            } else if showsAllProcessed, isAllProcessed {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.title3)
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Everything is processed")
+                        Text(model.chunkCount == 1
+                             ? "Your recording is transcribed and summarized."
+                             : "All \(model.chunkCount) clips are transcribed and summarized.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 2)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("pipeline-all-processed")
             } else {
                 Button {
                     model.processNow()
                 } label: {
-                    HStack {
-                        Label("Process now", systemImage: "sparkles")
-                        Spacer()
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "sparkles")
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Process now")
+                            if let pendingSummary {
+                                Text(pendingSummary)
+                                    .font(.footnote)
+                                    // Explicit color: .secondary inside a
+                                    // button label would take the tint.
+                                    .foregroundStyle(Color(.secondaryLabel))
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        if pendingTotal > 0 {
+                            Text("\(pendingTotal)")
+                                .font(.footnote.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.orange))
+                                .accessibilityHidden(true)
+                        }
                     }
                 }
                 .disabled(model.isInstalling)
@@ -971,5 +1040,126 @@ struct ProcessingActivityView: View {
     private static func elapsed(from start: Date, to now: Date) -> String {
         let seconds = max(0, Int(now.timeIntervalSince(start)))
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+// MARK: - Model info
+
+/// What each on-device model does and which model it is, shown from the
+/// info button beside its row on Status.
+struct ModelInfo: Identifiable {
+    let id: String
+    let title: String
+    let symbol: String
+    let purpose: String
+    let whyNeeded: String
+    let modelName: String
+    let engine: String
+    let downloadSize: String?
+
+    private static func size(_ bytes: Int64?) -> String? {
+        guard let bytes else { return nil }
+        return "About " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    static let speech = ModelInfo(
+        id: "speech",
+        title: "Speech model",
+        symbol: "waveform",
+        purpose: "Turns each recording into text, in Arabic and English exactly as spoken. It never translates.",
+        whyNeeded: "Required. Without it nothing is transcribed, and the text model and speaker labels have nothing to work with.",
+        modelName: PhoneAIModelCatalog.whisperLargeV3Turbo.displayName,
+        engine: "WhisperKit by Argmax, on the Neural Engine",
+        downloadSize: size(PhoneAIModelCatalog.whisperLargeV3Turbo.expectedBytes)
+    )
+
+    static let text = ModelInfo(
+        id: "text",
+        title: "Text model",
+        symbol: "text.bubble",
+        purpose: "Reads your transcripts, splits the day into separate conversations, and writes a title, summary, and category for each.",
+        whyNeeded: "Needed for conversations, titles, and summaries. Without it you still get raw transcripts.",
+        modelName: PhoneAIModelCatalog.qwen3_1_7b_4bit.displayName,
+        engine: "MLX, on the GPU",
+        downloadSize: size(PhoneAIModelCatalog.qwen3_1_7b_4bit.expectedBytes)
+    )
+
+    static let speakers = ModelInfo(
+        id: "speakers",
+        title: "Speaker labels",
+        symbol: "person.2.wave.2",
+        purpose: "Tells voices apart so transcripts show who said what: Speaker 1, Speaker 2, and so on.",
+        whyNeeded: "Optional. Without it, every line is labelled just \"Speaker\". It doesn't know names, only that voices differ.",
+        modelName: "pyannote speaker segmentation and voice embedding",
+        engine: "SpeakerKit by Argmax, on device",
+        downloadSize: nil
+    )
+}
+
+/// Row title with an info button that opens a popover about the model.
+private struct ModelTitle: View {
+    let title: String
+    let info: ModelInfo
+    @State private var showingInfo = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title)
+            Button {
+                showingInfo = true
+            } label: {
+                Image(systemName: "info.circle")
+                    .foregroundStyle(Color.accentColor)
+                    .imageScale(.medium)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("About the \(title.lowercased())")
+            .popover(isPresented: $showingInfo) {
+                ModelInfoCard(info: info)
+                    .presentationCompactAdaptation(.popover)
+            }
+        }
+    }
+}
+
+private struct ModelInfoCard: View {
+    let info: ModelInfo
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(info.title, systemImage: info.symbol)
+                .font(.headline)
+            Text(info.purpose)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(info.whyNeeded)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                detail("Model", info.modelName)
+                detail("Runs with", info.engine)
+                if let size = info.downloadSize {
+                    detail("Download", size)
+                }
+            }
+            Label("Runs entirely on this \(DeviceNaming.current). Your audio and text never leave it.", systemImage: "lock.fill")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(20)
+        .frame(idealWidth: 360, maxWidth: 380)
+    }
+
+    private func detail(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.subheadline.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

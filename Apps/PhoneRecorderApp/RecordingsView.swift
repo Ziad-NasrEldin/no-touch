@@ -1463,7 +1463,7 @@ private struct RecordingDetailView: View {
                 .padding(.vertical, 4)
 
                 if item.transcript == nil || item.summary == nil {
-                    ProcessNowButton(model: model)
+                    ProcessNowButton(model: model, showsAllProcessed: false)
 
                     if !model.isProcessing, !model.analysisActivity.isActive,
                        let status = model.statusMessage, !status.isEmpty {
