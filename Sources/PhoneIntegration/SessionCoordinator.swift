@@ -991,6 +991,22 @@ public actor SessionCoordinator {
     public func installTextModel() async throws {
         try await intelligence.installModel()
     }
+
+    /// Speaker-separation models live next to the installed speech model.
+    /// False until the speech model is installed.
+    public func speakerModelsInstalled() async -> Bool {
+        guard let speech = await transcriber.installSnapshot().installDirectory else { return false }
+        return SpeakerModels.isInstalled(forSpeechInstall: URL(fileURLWithPath: speech, isDirectory: true))
+    }
+
+    /// Explicit user action only (part of "Install models").
+    public func installSpeakerModels() async throws {
+        guard let speech = await transcriber.installSnapshot().installDirectory else {
+            throw RecorderError.modelNotReady
+        }
+        try await SpeakerModels.install(forSpeechInstall: URL(fileURLWithPath: speech, isDirectory: true))
+        await emit(.info, "integration.speaker_models_installed", [:])
+    }
     public func cancelModelInstalls() async {
         await transcriber.cancelInstall()
         await intelligence.cancelInstall()

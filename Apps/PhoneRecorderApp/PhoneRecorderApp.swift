@@ -88,8 +88,11 @@ final class PhoneRecorderModel: ObservableObject {
         phoneSession?.state == .recording
     }
 
+    /// Speaker-separation models (installed with "Install models").
+    @Published var speakerModelsReady = false
+
     var allModelsReady: Bool {
-        speechReadiness == .ready && textReadiness == .ready
+        speechReadiness == .ready && textReadiness == .ready && speakerModelsReady
     }
 
     private init() {
@@ -268,6 +271,7 @@ final class PhoneRecorderModel: ObservableObject {
         applyTextSnapshot(await coordinator.textInstallSnapshot())
         speechReadiness = await coordinator.transcriptionReadiness()
         textReadiness = await coordinator.intelligenceReadiness()
+        speakerModelsReady = await coordinator.speakerModelsInstalled()
 
         let queued = (try? await store.analysisJobs(state: .queued)) ?? []
         let failed = (try? await store.analysisJobs(state: .failed)) ?? []
@@ -318,12 +322,16 @@ final class PhoneRecorderModel: ObservableObject {
             }
             do {
                 if await coordinator.transcriptionReadiness() != .ready {
-                    self.installStage = "Downloading speech model (1/2)…"
+                    self.installStage = "Downloading speech model (1/3)…"
                     try await coordinator.installSpeechModel()
                 }
                 if await coordinator.intelligenceReadiness() != .ready {
-                    self.installStage = "Downloading text model (2/2)…"
+                    self.installStage = "Downloading text model (2/3)…"
                     try await coordinator.installTextModel()
+                }
+                if !(await coordinator.speakerModelsInstalled()) {
+                    self.installStage = "Downloading speaker model (3/3)…"
+                    try await coordinator.installSpeakerModels()
                 }
                 // Jobs that failed pre-install (modelNotReady) become runnable.
                 let retriedTranscription = await coordinator.requeueFailedJobs(kind: .transcription, triggerDrain: false)
@@ -566,6 +574,7 @@ final class PhoneRecorderModel: ObservableObject {
         }
         speechReadiness = .ready
         textReadiness = .ready
+        speakerModelsReady = !UserDefaults.standard.bool(forKey: "NoTouchFixtureNoSpeakerModels")
         sessionCount = 2
         chunkCount = 67
         groupCount = 3

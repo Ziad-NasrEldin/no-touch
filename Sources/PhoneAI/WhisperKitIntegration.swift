@@ -24,7 +24,7 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
     private let descriptorID: String
     private let allowsSpeakerDiarization: @Sendable () async -> Bool
     private var pipe: WhisperKit?
-    private var speakerModelsBase: URL?
+    private var speechInstallDirectory: URL?
     #if canImport(SpeakerKit)
     private var speakerKit: SpeakerKit?
     private var speakerModelUnavailable = false
@@ -72,7 +72,7 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
         )
         pipe = try await WhisperKit(config)
         // Speaker models live next to the speech model install.
-        speakerModelsBase = directory.deletingLastPathComponent().appendingPathComponent("speakerkit", isDirectory: true)
+        speechInstallDirectory = directory
         #if canImport(SpeakerKit)
         speakerModelUnavailable = false
         #endif
@@ -149,9 +149,11 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
     }
 
     /// Diarizes the same audio with SpeakerKit (pyannote, on-device) and
-    /// labels each transcript segment with the speaker that overlaps it most.
-    /// Best effort: any failure (e.g. speaker models not downloadable yet)
-    /// leaves segments unlabeled instead of failing the transcription.
+    /// labels the transcript by speaker. Whisper often returns two people's
+    /// back-to-back lines as one segment, so segments with word timestamps
+    /// are split wherever the speaker changes.
+    /// Best effort: any failure leaves segments unlabeled instead of failing
+    /// the transcription.
     private func assignSpeakers(
         to segments: inout [EngineTranscriptSegment],
         samples: [Float],
@@ -163,19 +165,16 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
         // can dispatch GPU work) and adds ~200-400 MB of model residency. Skip
         // diarization whenever GPU/foreground execution is disallowed.
         guard await allowsSpeakerDiarization() else { return }
+        // Inference must stay strictly offline: speaker models come only from
+        // the user's install action. Checked every time (cheap) so models
+        // installed after this engine loaded are picked up.
+        guard let speechDirectory = speechInstallDirectory,
+              SpeakerModels.isInstalled(forSpeechInstall: speechDirectory)
+        else { return }
         do {
             if speakerKit == nil {
-                // Inference must stay strictly offline: never download from
-                // Hugging Face here; skip diarization cleanly when SpeakerKit
-                // weights are not already present locally.
-                guard let base = speakerModelsBase,
-                      FileManager.default.fileExists(atPath: base.path)
-                else {
-                    speakerModelUnavailable = true
-                    return
-                }
                 speakerKit = try await SpeakerKit(PyannoteConfig(
-                    downloadBase: base.path,
+                    downloadBase: SpeakerModels.directory(forSpeechInstall: speechDirectory).path,
                     download: false,
                     load: true,
                     verbose: false,
@@ -187,36 +186,87 @@ public actor WhisperKitSpeechEngine: SpeechTranscriptionEngine {
             }
             guard let speakerKit else { return }
             let result = try await speakerKit.diarize(audioArray: samples)
-            let turns: [(id: Int, start: TimeInterval, end: TimeInterval)] = result.segments.compactMap { turn in
+            let turns: [SpeakerTurn] = result.segments.compactMap { turn in
                 guard let id = turn.speaker.speakerId else { return nil }
-                return (id, TimeInterval(turn.startTime) + mediaTimeOffset, TimeInterval(turn.endTime) + mediaTimeOffset)
+                return SpeakerTurn(
+                    id: id,
+                    start: TimeInterval(turn.startTime) + mediaTimeOffset,
+                    end: TimeInterval(turn.endTime) + mediaTimeOffset
+                )
             }
             guard !turns.isEmpty else { return }
-            for index in segments.indices {
-                let seg = segments[index]
-                var overlapBySpeaker: [Int: TimeInterval] = [:]
-                for turn in turns {
-                    let overlap = min(seg.end, turn.end) - max(seg.start, turn.start)
-                    if overlap > 0 { overlapBySpeaker[turn.id, default: 0] += overlap }
-                }
-                if let best = overlapBySpeaker.max(by: { $0.value < $1.value })?.key {
-                    segments[index].speakerID = best
-                } else {
-                    // No overlap: take the nearest turn.
-                    let mid = (seg.start + seg.end) / 2
-                    segments[index].speakerID = turns.min(by: {
-                        abs(($0.start + $0.end) / 2 - mid) < abs(($1.start + $1.end) / 2 - mid)
-                    })?.id
-                }
-            }
+            segments = Self.splitBySpeaker(segments, turns: turns)
         } catch {
-            // Diarization is optional; keep the transcript and avoid retrying
-            // missing local models on every subsequent chunk.
+            // A load failure (corrupt/missing files) would repeat on every
+            // chunk; stop trying until the engine is reloaded.
             if speakerKit == nil {
                 speakerModelUnavailable = true
             }
         }
         #endif
+    }
+
+    struct SpeakerTurn {
+        let id: Int
+        let start: TimeInterval
+        let end: TimeInterval
+    }
+
+    static func speaker(forStart start: TimeInterval, end: TimeInterval, turns: [SpeakerTurn]) -> Int? {
+        var overlapBySpeaker: [Int: TimeInterval] = [:]
+        for turn in turns {
+            let overlap = min(end, turn.end) - max(start, turn.start)
+            if overlap > 0 { overlapBySpeaker[turn.id, default: 0] += overlap }
+        }
+        if let best = overlapBySpeaker.max(by: { $0.value < $1.value })?.key {
+            return best
+        }
+        let mid = (start + end) / 2
+        return turns.min(by: {
+            abs(($0.start + $0.end) / 2 - mid) < abs(($1.start + $1.end) / 2 - mid)
+        })?.id
+    }
+
+    static func splitBySpeaker(_ segments: [EngineTranscriptSegment], turns: [SpeakerTurn]) -> [EngineTranscriptSegment] {
+        var output: [EngineTranscriptSegment] = []
+        for segment in segments {
+            guard let words = segment.words, words.count > 1 else {
+                var labeled = segment
+                labeled.speakerID = speaker(forStart: segment.start, end: segment.end, turns: turns)
+                output.append(labeled)
+                continue
+            }
+            // Group consecutive words by speaker.
+            var runs: [(speaker: Int?, words: [EngineWord])] = []
+            for word in words {
+                let id = speaker(forStart: word.start, end: word.end, turns: turns)
+                if let last = runs.last, last.speaker == id {
+                    runs[runs.count - 1].words.append(word)
+                } else {
+                    runs.append((id, [word]))
+                }
+            }
+            if runs.count == 1 {
+                var labeled = segment
+                labeled.speakerID = runs[0].speaker
+                output.append(labeled)
+                continue
+            }
+            for run in runs {
+                let text = stripSpecialTokens(run.words.map(\.text).joined())
+                guard !text.isEmpty, let first = run.words.first, let last = run.words.last else { continue }
+                output.append(EngineTranscriptSegment(
+                    start: first.start,
+                    end: last.end,
+                    text: text,
+                    averageLogProbability: segment.averageLogProbability,
+                    noSpeechProbability: segment.noSpeechProbability,
+                    words: run.words,
+                    speakerID: run.speaker
+                ))
+            }
+        }
+        return output
     }
 
     /// WhisperKit segment text can carry decoder control tokens like

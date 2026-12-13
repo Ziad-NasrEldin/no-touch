@@ -44,6 +44,10 @@ struct ContentView: View {
                     expectedBytes: model.textExpectedBytes,
                     failureReason: model.textFailureReason
                 )
+                LabeledContent("Speaker labels") {
+                    Text(model.speakerModelsReady ? "Ready" : "Not installed")
+                        .foregroundStyle(model.speakerModelsReady ? .green : .secondary)
+                }
             } header: {
                 Text("Models")
             } footer: {
@@ -84,7 +88,9 @@ struct ContentView: View {
                         } else if model.speechReadiness == .failed || model.textReadiness == .failed {
                             Label("Retry model download", systemImage: "arrow.clockwise.circle")
                         } else {
-                            Label("Install models", systemImage: "arrow.down.circle")
+                            Label(model.speechReadiness == .ready && model.textReadiness == .ready
+                                  ? "Install speaker labels"
+                                  : "Install models", systemImage: "arrow.down.circle")
                         }
                         Spacer()
                     }
