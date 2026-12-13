@@ -177,7 +177,7 @@ public actor TextIntelligenceAdapter: TextIntelligenceAdapterProtocol, EngineBac
         guard await canExecute() else { throw CancellationError() }
         var result = try await gate.withExclusiveAccess {
             guard await canExecute() else { throw CancellationError() }
-            try await engine.load(installedAt: installed)
+            try await loadTextEngineReportingPreparation(engine, installedAt: installed)
             guard await canExecute() else { throw CancellationError() }
             return try await engine.complete(request)
         }
@@ -204,7 +204,7 @@ public actor TextIntelligenceAdapter: TextIntelligenceAdapterProtocol, EngineBac
             guard await canExecute() else { throw CancellationError() }
             result = try await gate.withExclusiveAccess {
                 guard await canExecute() else { throw CancellationError() }
-                try await engine.load(installedAt: installed)
+                try await loadTextEngineReportingPreparation(engine, installedAt: installed)
                 return try await engine.complete(retry)
             }
             metadata = try MetadataResponseParser.parse(
@@ -358,7 +358,7 @@ public actor TextIntelligenceAdapter: TextIntelligenceAdapterProtocol, EngineBac
                 let canExecute = self.canExecuteModel
                 let result = try await gate.withExclusiveAccess {
                     guard await canExecute() else { throw CancellationError() }
-                    try await engine.load(installedAt: installedAt)
+                    try await loadTextEngineReportingPreparation(engine, installedAt: installedAt)
                     guard await canExecute() else { throw CancellationError() }
                     return try await engine.complete(request)
                 }
@@ -382,4 +382,16 @@ public actor TextIntelligenceAdapter: TextIntelligenceAdapterProtocol, EngineBac
         }
         return mergeIndices
     }
+}
+
+/// Loads the text engine while publishing a "preparing text model" activity
+/// (shown only if the load is still running after a short delay).
+func loadTextEngineReportingPreparation(
+    _ engine: any TextIntelligenceEngine,
+    installedAt directory: URL?
+) async throws {
+    let reporter = AnalysisActivityReporter.shared
+    reporter.beginPreparing(.text)
+    defer { reporter.endPreparing() }
+    try await engine.load(installedAt: directory)
 }

@@ -60,6 +60,9 @@ final class PhoneRecorderModel: ObservableObject {
     @Published var isInstalling = false
     @Published var installStage: String?
     @Published var isProcessing = false
+    /// Live pipeline stage (transcribing 1 of 3, preparing the speech model…)
+    /// for both manual and automatic processing.
+    @Published var analysisActivity: AnalysisActivity = .idle
     @Published var statusMessage: String?
     @Published var lastError: String?
     @Published var recentJobError: FriendlyError?
@@ -146,6 +149,14 @@ final class PhoneRecorderModel: ObservableObject {
         }
 
         let center = NotificationCenter.default
+        notificationObservers.append(center.addObserver(
+            forName: AnalysisActivityReporter.didChange, object: nil, queue: .main
+        ) { [weak self] note in
+            let activity = note.userInfo?["activity"] as? AnalysisActivity ?? .idle
+            Task { @MainActor in
+                self?.analysisActivity = activity
+            }
+        })
         notificationObservers.append(center.addObserver(
             forName: RecorderLiveNotifications.analysisDidChange, object: nil, queue: .main
         ) { [weak self] _ in
@@ -536,6 +547,23 @@ final class PhoneRecorderModel: ObservableObject {
 
     #if DEBUG
     private func applyFixtureStatus() {
+        // -NoTouchFixtureActivity speechFirst|speech|transcribing|organizing|summarizing
+        switch UserDefaults.standard.string(forKey: "NoTouchFixtureActivity") {
+        case "speechFirst":
+            analysisActivity = AnalysisActivity(phase: .transcribing(current: 1, total: 1),
+                preparing: .speech(firstOnThisDevice: true), preparingSince: Date().addingTimeInterval(-194))
+        case "speech":
+            analysisActivity = AnalysisActivity(phase: .transcribing(current: 1, total: 1),
+                preparing: .speech(firstOnThisDevice: false), preparingSince: Date().addingTimeInterval(-3))
+        case "transcribing":
+            analysisActivity = AnalysisActivity(phase: .transcribing(current: 2, total: 5), preparing: .none, preparingSince: nil)
+        case "organizing":
+            analysisActivity = AnalysisActivity(phase: .organizing, preparing: .none, preparingSince: nil)
+        case "summarizing":
+            analysisActivity = AnalysisActivity(phase: .summarizing(current: 1, total: 3), preparing: .none, preparingSince: nil)
+        default:
+            break
+        }
         speechReadiness = .ready
         textReadiness = .ready
         sessionCount = 2

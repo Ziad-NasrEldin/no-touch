@@ -1,3 +1,4 @@
+import PhoneAI
 import SwiftUI
 import UIKit
 import AVFoundation
@@ -1453,30 +1454,19 @@ private struct RecordingDetailView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     if let category = item.category { CategoryChip(text: category) }
                     Text(item.summary ?? (item.transcript == nil
-                        ? "No summary yet. Install the models on the Status tab, then tap Process now."
+                        ? (model.speechReadiness == .ready
+                            ? "No summary yet. Tap Process now to transcribe and summarize this recording."
+                            : "No summary yet. Install the models on the Status tab, then tap Process now.")
                         : "No summary yet. It appears once the text model has processed this conversation."))
                         .foregroundStyle(item.summary == nil ? .secondary : .primary)
                 }
                 .padding(.vertical, 4)
 
                 if item.transcript == nil || item.summary == nil {
-                    Button {
-                        model.processNow()
-                    } label: {
-                        HStack {
-                            if model.isProcessing {
-                                ProgressView()
-                                    .padding(.trailing, 4)
-                                Text("Processing…")
-                            } else {
-                                Label("Process now", systemImage: "sparkles")
-                            }
-                            Spacer()
-                        }
-                    }
-                    .disabled(model.isProcessing || model.isInstalling)
+                    ProcessNowButton(model: model)
 
-                    if let status = model.statusMessage, !status.isEmpty {
+                    if !model.isProcessing, !model.analysisActivity.isActive,
+                       let status = model.statusMessage, !status.isEmpty {
                         Text(status)
                             .font(.footnote)
                             .foregroundStyle(.secondary)

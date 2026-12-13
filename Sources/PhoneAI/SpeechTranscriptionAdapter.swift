@@ -117,8 +117,13 @@ public actor SpeechTranscriptionAdapter: SpeechTranscriptionAdapterProtocol, Eng
 
         let installedDirectory = try await readyInstallDirectory()
         let engine = self.engine
+        let diagnostics = self.diagnostics
         let result = try await gate.withExclusiveAccess {
-            try await engine.load(installedAt: installedDirectory)
+            try await Self.loadReportingPreparation(
+                engine: engine,
+                installedDirectory: installedDirectory,
+                diagnostics: diagnostics
+            )
             return try await engine.transcribe(
                 samples: decoded.samples,
                 sampleRate: decoded.sampleRate,
@@ -182,6 +187,41 @@ public actor SpeechTranscriptionAdapter: SpeechTranscriptionAdapterProtocol, Eng
     }
 
     // MARK: - Internals
+
+    /// Loads the engine while publishing a "preparing model" activity so the
+    /// UI can explain long first loads (CoreML device optimization). Loads of
+    /// an already-resident engine return immediately and clear the state in
+    /// the same main-queue turn, so nothing visible flickers.
+    private static func loadReportingPreparation(
+        engine: any SpeechTranscriptionEngine,
+        installedDirectory: URL?,
+        diagnostics: @Sendable (DiagnosticsEvent) -> Void
+    ) async throws {
+        guard engine.requiresModelInstall else {
+            try await engine.load(installedAt: installedDirectory)
+            return
+        }
+        let reporter = AnalysisActivityReporter.shared
+        let version = engine.modelVersion
+        let firstOnDevice = !reporter.hasPreparedSpeechModel(version: version)
+        reporter.beginPreparing(.speech(firstOnThisDevice: firstOnDevice))
+        let started = Date()
+        defer { reporter.endPreparing() }
+        try await engine.load(installedAt: installedDirectory)
+        reporter.markSpeechModelPrepared(version: version)
+        let seconds = Date().timeIntervalSince(started)
+        if seconds >= 1 {
+            diagnostics(DiagnosticsEvent(
+                subsystem: .ai,
+                name: "transcription.engine_loaded",
+                payload: [
+                    "engine": engine.engineIdentifier,
+                    "seconds": String(format: "%.1f", seconds),
+                    "firstOnDevice": firstOnDevice ? "true" : "false",
+                ]
+            ))
+        }
+    }
 
     private func readyInstallDirectory() async throws -> URL? {
         guard engine.requiresModelInstall else { return nil }

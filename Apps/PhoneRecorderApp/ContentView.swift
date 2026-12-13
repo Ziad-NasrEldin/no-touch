@@ -1,3 +1,4 @@
+import PhoneAI
 import SwiftUI
 import RecorderContracts
 import PhoneIntegration
@@ -98,23 +99,10 @@ struct ContentView: View {
                     }
                 }
 
-                Button {
-                    model.processNow()
-                } label: {
-                    HStack {
-                        if model.isProcessing {
-                            ProgressView()
-                                .padding(.trailing, 4)
-                            Text("Processing…")
-                        } else {
-                            Label("Process now", systemImage: "sparkles")
-                        }
-                        Spacer()
-                    }
-                }
-                .disabled(model.isProcessing || model.isInstalling)
+                ProcessNowButton(model: model)
 
-                if let status = model.statusMessage, !status.isEmpty {
+                if !model.isProcessing, !model.analysisActivity.isActive,
+                   let status = model.statusMessage, !status.isEmpty {
                     Text(status)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -854,5 +842,128 @@ struct ExportDataView: View {
             Text(exporter.errorMessage ?? "")
         }
         .onDisappear { exporter.cancel() }
+    }
+}
+
+// MARK: - Processing status
+
+/// "Process now" button that turns into a live description of what the
+/// on-device pipeline is doing, for manual and automatic passes alike.
+struct ProcessNowButton: View {
+    @ObservedObject var model: PhoneRecorderModel
+
+    private var isBusy: Bool { model.isProcessing || model.analysisActivity.isActive }
+
+    var body: some View {
+        Group {
+            if isBusy {
+                // Not a disabled button: disabled styling would wash out the
+                // status text the user needs to read.
+                ProcessingActivityView(activity: model.analysisActivity)
+            } else {
+                Button {
+                    model.processNow()
+                } label: {
+                    HStack {
+                        Label("Process now", systemImage: "sparkles")
+                        Spacer()
+                    }
+                }
+                .disabled(model.isInstalling)
+            }
+        }
+        .animation(.default, value: model.analysisActivity)
+    }
+}
+
+struct ProcessingActivityView: View {
+    let activity: AnalysisActivity
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            ProgressView()
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .foregroundStyle(.primary)
+                if let detail {
+                    Text(detail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let fraction {
+                    ProgressView(value: fraction)
+                        .padding(.top, 2)
+                }
+                if let since = activity.preparingSince {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text("Running for \(Self.elapsed(from: since, to: context.date))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("pipeline-activity")
+    }
+
+    private var title: String {
+        switch activity.preparing {
+        case .speech(firstOnThisDevice: true):
+            return "Getting the speech model ready"
+        case .speech(firstOnThisDevice: false):
+            return "Loading the speech model"
+        case .text:
+            return "Loading the text model"
+        case .none:
+            break
+        }
+        switch activity.phase {
+        case .idle:
+            return "Checking for new recordings…"
+        case .transcribing(let current, let total):
+            return total > 1 ? "Transcribing clip \(current) of \(total)" : "Transcribing"
+        case .organizing:
+            return "Grouping into conversations"
+        case .summarizing(let current, let total):
+            return total > 1 ? "Writing summary \(current) of \(total)" : "Writing title and summary"
+        }
+    }
+
+    private var detail: String? {
+        switch activity.preparing {
+        case .speech(firstOnThisDevice: true):
+            return "This is the first time on this \(DeviceNaming.current), so the model is being optimized for its chip. It can take several minutes; after that, recordings start right away. Keep No Touch open."
+        case .speech(firstOnThisDevice: false), .text:
+            return "This usually takes a few seconds."
+        case .none:
+            break
+        }
+        switch activity.phase {
+        case .idle: return nil
+        case .transcribing: return "Turning speech into text on this \(DeviceNaming.current)."
+        case .organizing: return "Splitting the day into separate conversations."
+        case .summarizing: return "Writing titles and summaries on this \(DeviceNaming.current)."
+        }
+    }
+
+    private var fraction: Double? {
+        guard activity.preparing == .none else { return nil }
+        switch activity.phase {
+        case .transcribing(let current, let total) where total > 1,
+             .summarizing(let current, let total) where total > 1:
+            return Double(current - 1) / Double(total)
+        default:
+            return nil
+        }
+    }
+
+    private static func elapsed(from start: Date, to now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(start)))
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 }

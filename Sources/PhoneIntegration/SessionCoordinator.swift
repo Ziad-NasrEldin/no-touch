@@ -501,11 +501,19 @@ public actor SessionCoordinator {
         }
 
         var summary = DrainSummary()
+        let activity = AnalysisActivityReporter.shared
+        defer { activity.setPhase(.idle) }
 
         // Phase 1 — transcription drain; track which sessions gained output.
         var dirtySessions = Set<UUID>()
         let speechReady = await transcriber.readiness() == .ready
+        var transcriptionTotal = speechReady ? await queuedJobCount(kind: .transcription) : 0
         while speechReady, summary.transcriptionJobs < maxJobsPerKind, !Task.isCancelled {
+            if transcriptionTotal > 0 {
+                let current = summary.transcriptionJobs + 1
+                transcriptionTotal = min(max(transcriptionTotal, current), maxJobsPerKind)
+                activity.setPhase(.transcribing(current: current, total: transcriptionTotal))
+            }
             if !isManual {
                 guard await canContinueAutomaticWork() else { break }
                 if summary.transcriptionJobs > 0 {
@@ -563,6 +571,7 @@ public actor SessionCoordinator {
                 }
             }
         }
+        if !regroupSet.isEmpty { activity.setPhase(.organizing) }
         for sessionID in regroupSet where !Task.isCancelled {
             guard await allowsTextModel() else { break }
             if !isManual, !(await canContinueAutomaticWork()) { break }
@@ -594,7 +603,11 @@ public actor SessionCoordinator {
         if hasQueuedIntelligence {
             await prepareForTextModelLoad()
         }
+        var intelligenceTotal = hasQueuedIntelligence ? await queuedJobCount(kind: .intelligence) : 0
         while hasQueuedIntelligence, summary.intelligenceJobs < maxJobsPerKind, !Task.isCancelled {
+            let current = summary.intelligenceJobs + 1
+            intelligenceTotal = min(max(intelligenceTotal, current), maxJobsPerKind)
+            activity.setPhase(.summarizing(current: current, total: intelligenceTotal))
             guard await allowsTextModel() else { break }
             if !isManual {
                 guard await canContinueAutomaticWork() else { break }
@@ -1024,6 +1037,10 @@ public actor SessionCoordinator {
     /// whether another OS window is needed after its pass.
     public func queuedJobCount() async -> Int {
         (try? await store.analysisJobs(state: .queued).count) ?? 0
+    }
+
+    private func queuedJobCount(kind: AnalysisJobKind) async -> Int {
+        ((try? await store.analysisJobs(state: .queued)) ?? []).filter { $0.kind == kind }.count
     }
 
     /// Public diagnostics sink for integration-layer callers (BG scheduler).
