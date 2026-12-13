@@ -1218,6 +1218,9 @@ private struct RecordingRowContent: View {
     let isActive: Bool
     let isPlaying: Bool
     var isSelected = false
+    /// `.increased` only while drawn on the accent-colored selection; an unfocused
+    /// (grey) selection stays `.standard`, so colors must not be forced white there.
+    @Environment(\.backgroundProminence) private var prominence
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -1231,7 +1234,7 @@ private struct RecordingRowContent: View {
                 if isPlaying {
                     Image(systemName: "waveform")
                         .font(.caption)
-                        .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.tint))
+                        .foregroundStyle(isSelected && prominence == .increased ? AnyShapeStyle(.white) : AnyShapeStyle(.tint))
                         .symbolEffect(.variableColor.iterative, isActive: true)
                 } else if isActive {
                     Text("Paused")
@@ -1254,7 +1257,9 @@ private struct ConversationRow: View {
     /// Selected in the iPad split view (drawn on the accent highlight).
     var isSelected = false
 
-    private var isProminent: Bool { isSelected }
+    @Environment(\.backgroundProminence) private var prominence
+    /// True only on the accent-colored highlight; a grey (unfocused) selection keeps normal colors.
+    private var isProminent: Bool { isSelected && prominence == .increased }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
