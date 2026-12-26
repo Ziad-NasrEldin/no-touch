@@ -458,6 +458,42 @@ public actor SQLiteArchiveStore: ExtendedArchiveStoreProtocol, DiagnosticsSink {
         try database.execute(Self.jobInsertSQL, Self.jobParams(job))
     }
 
+    /// Track membership, not an independently incremented counter. The job
+    /// upsert preserves batch_phase, so committing a result advances progress.
+    /// A saved transcript waiting for speaker identification has completed
+    /// its first pass. Track those retries separately from newly arrived clips.
+    public func analysisProgress(
+        kind: AnalysisJobKind, needsSpeakers: Bool = false
+    ) throws -> (current: Int, total: Int)? {
+        try ensureOpen()
+        let phase = SQLiteValue.text(needsSpeakers ? "speakers" : "initial")
+        let batch: [SQLiteValue] = [.text(kind.rawValue), phase]
+        let pending = "state IN ('queued','running') AND last_error IS "
+            + (needsSpeakers ? "?" : "NOT ?")
+        let retry = SQLiteValue.text(AnalysisJob.speakerRetry)
+        return try database.inTransaction {
+            let active = try database.scalarInt(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE kind=? AND batch_phase=? AND " + pending + ")",
+                batch + [retry]
+            )
+            if active == 0 {
+                try database.execute("UPDATE jobs SET batch_phase=NULL WHERE kind=? AND batch_phase=?", batch)
+            }
+            try database.execute(
+                "UPDATE jobs SET batch_phase=? WHERE kind=? AND batch_phase IS NOT ? AND " + pending,
+                [phase] + batch + [retry]
+            )
+            let remaining = try database.scalarInt(
+                "SELECT COUNT(*) FROM jobs WHERE kind=? AND " + pending, [.text(kind.rawValue), retry]
+            )
+            guard remaining > 0 else { return nil }
+            let total = try database.scalarInt(
+                "SELECT COUNT(*) FROM jobs WHERE kind=? AND batch_phase=? AND state!='cancelled'", batch
+            )
+            return (Int(total - remaining + 1), Int(total))
+        }
+    }
+
     public func nextAnalysisJob(kind: AnalysisJobKind?) async throws -> AnalysisJob? {
         try ensureOpen()
         let sql = """

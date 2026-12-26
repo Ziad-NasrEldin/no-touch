@@ -507,14 +507,8 @@ public actor SessionCoordinator {
         // Phase 1 — transcription drain; track which sessions gained output.
         var dirtySessions = Set<UUID>()
         let speechReady = await transcriber.readiness() == .ready
-        var transcriptionTotal = speechReady ? await queuedJobCount(kind: .transcription) : 0
-        var scanBatchTotal: Int?
+        var scanning = false
         while speechReady, summary.transcriptionJobs < maxJobsPerKind, !Task.isCancelled {
-            if transcriptionTotal > 0 {
-                let current = summary.transcriptionJobs + 1
-                transcriptionTotal = min(max(transcriptionTotal, current), maxJobsPerKind)
-                activity.setPhase(.transcribing(current: current, total: transcriptionTotal))
-            }
             if !isManual {
                 guard await canContinueAutomaticWork() else { break }
                 if summary.transcriptionJobs > 0 {
@@ -532,28 +526,24 @@ public actor SessionCoordinator {
                     if next.needsSpeakers {
                         guard next.updatedAt < retryBefore, await speakerModelsInstalled() else { break }
                     }
-                    scanBatchTotal = nil
+                    scanning = false
+                    await reportProgress(for: .transcription, needsSpeakers: next.needsSpeakers)
                     job = try await runner.runNextQueuedJob(kind: .transcription)
                 } else if let request = try await store.nextAnalysisJob(kind: .retranscription) {
                     guard !request.needsSpeakers || request.updatedAt < retryBefore,
                           await speakerModelsInstalled() else { break }
-                    let current = summary.transcriptionJobs + 1
-                    let remaining = await queuedJobCount(kind: .retranscription)
-                    activity.setPhase(.transcribing(current: current, total: current + max(0, remaining - 1)))
+                    await reportProgress(for: .retranscription, needsSpeakers: request.needsSpeakers)
                     job = try await runner.runNextQueuedJob(kind: .retranscription)
                 } else {
-                    guard scanBatchTotal != nil || summary.transcriptionJobs == 0,
+                    guard scanning || summary.transcriptionJobs == 0,
                           let scan = try await store.nextAnalysisJob(kind: .voiceScan),
                           !scan.needsSpeakers || scan.updatedAt < retryBefore,
                           await speakerModelsInstalled()
                     else { break }
                     if await allowsTextModel(), await intelligence.readiness() == .ready,
                        try await store.nextAnalysisJob(kind: .intelligence) != nil { break }
-                    if scanBatchTotal == nil {
-                        scanBatchTotal = min(maxJobsPerKind, await queuedJobCount(kind: .voiceScan))
-                    }
-                    let current = summary.transcriptionJobs + 1
-                    activity.setPhase(.transcribing(current: current, total: max(current, scanBatchTotal ?? current)))
+                    scanning = true
+                    await reportProgress(for: .voiceScan, needsSpeakers: scan.needsSpeakers)
                     job = try await runner.runNextQueuedJob(kind: .voiceScan)
                 }
             } catch {
@@ -635,12 +625,8 @@ public actor SessionCoordinator {
         if hasQueuedIntelligence {
             await prepareForTextModelLoad()
         }
-        var intelligenceTotal = hasQueuedIntelligence ? await queuedJobCount(kind: .intelligence) : 0
         while hasQueuedIntelligence, summary.intelligenceJobs < maxJobsPerKind, !Task.isCancelled {
-            if scanBatchTotal != nil, (try? await store.nextAnalysisJob(kind: .transcription)) != nil { break }
-            let current = summary.intelligenceJobs + 1
-            intelligenceTotal = min(max(intelligenceTotal, current), maxJobsPerKind)
-            activity.setPhase(.summarizing(current: current, total: intelligenceTotal))
+            if scanning, (try? await store.nextAnalysisJob(kind: .transcription)) != nil { break }
             guard await allowsTextModel() else { break }
             if !isManual {
                 guard await canContinueAutomaticWork() else { break }
@@ -652,6 +638,7 @@ public actor SessionCoordinator {
             guard await allowsTextModel() else { break }
             let job: AnalysisJob?
             do {
+                await reportProgress(for: .intelligence)
                 job = try await runner.runNextQueuedJob(kind: .intelligence)
             } catch {
                 await emit(.error, "integration.drain_error", ["kind": "intelligence", "error": errorClass(error)])
@@ -1106,8 +1093,11 @@ public actor SessionCoordinator {
         (try? await store.analysisJobs(state: .queued).count) ?? 0
     }
 
-    private func queuedJobCount(kind: AnalysisJobKind) async -> Int {
-        ((try? await store.analysisJobs(state: .queued)) ?? []).filter { $0.kind == kind }.count
+    private func reportProgress(for kind: AnalysisJobKind, needsSpeakers: Bool = false) async {
+        guard let progress = try? await store.analysisProgress(kind: kind, needsSpeakers: needsSpeakers) else { return }
+        AnalysisActivityReporter.shared.setPhase(kind == .intelligence
+            ? .summarizing(current: progress.current, total: progress.total)
+            : .transcribing(current: progress.current, total: progress.total))
     }
 
     /// Public diagnostics sink for integration-layer callers (BG scheduler).

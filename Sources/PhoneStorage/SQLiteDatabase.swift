@@ -32,7 +32,7 @@ final class ArchiveDatabase {
     private(set) var schemaVersion = 0
 
     /// Bump whenever the schema changes; migrations run in order, additively.
-    static let currentSchemaVersion = 3
+    static let currentSchemaVersion = 4
 
     init(fileURL: URL) {
         self.fileURL = fileURL
@@ -247,6 +247,10 @@ final class ArchiveDatabase {
                         DELETE FROM voices WHERE chunk=OLD.chunk_id AND speaker=OLD.speaker_id;
                     END
                     """)
+            }
+            if version < 4 {
+                try execute("ALTER TABLE jobs ADD COLUMN batch_phase TEXT")
+                try execute("CREATE INDEX jobs_batch ON jobs(kind, batch_phase, state) WHERE batch_phase IS NOT NULL")
             }
             try execute("PRAGMA user_version = \(ArchiveDatabase.currentSchemaVersion)")
         }
